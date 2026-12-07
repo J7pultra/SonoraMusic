@@ -1,0 +1,464 @@
+:root,
+[data-theme="youtube"] {
+  --accent: #f43f5e;
+  --accent-text: #fb7185;
+  --accent-soft: rgba(244, 63, 94, 0.16);
+  --accent-border: rgba(244, 63, 94, 0.34);
+}
+
+[data-theme="spotify"] {
+  --accent: #1ed760;
+  --accent-text: #4ade80;
+  --accent-soft: rgba(30, 215, 96, 0.16);
+  --accent-border: rgba(30, 215, 96, 0.34);
+}
+
+[data-theme="apple"] {
+  --accent: #fa2d48;
+  --accent-text: #ff5c72;
+  --accent-soft: rgba(250, 45, 72, 0.16);
+  --accent-border: rgba(250, 45, 72, 0.34);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 760px;
+  height: 120px;
+  overflow: hidden;
+  background: transparent !important;
+  color: #f4f4f5;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+#island-root {
+  width: 760px;
+  height: 120px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: transparent;
+}
+
+.island-shell {
+  transform: translateY(-36px) scale(0.9);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+  will-change: transform, opacity;
+}
+
+.island-shell.visible {
+  transform: translateY(0) scale(1);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.island-pill {
+  position: relative;
+  overflow: hidden;
+  width: 220px;
+  height: 38px;
+  border-radius: 9999px;
+  padding: 0 10px;
+  background: rgba(10, 10, 14, 0.92);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  transition:
+    width 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding 360ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.island-pill.toast {
+  width: 330px;
+  height: 40px;
+  padding: 0 12px;
+}
+
+.island-pill.expanded {
+  width: 710px;
+  height: 76px;
+  border-radius: 24px;
+  padding: 0 16px;
+}
+
+.ambient-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.2;
+  filter: blur(22px);
+  transform: scale(1.35);
+  pointer-events: none;
+}
+
+.content {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.compact-view {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.island-pill.expanded .compact-view {
+  display: none;
+}
+
+.expanded-view {
+  display: none;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.island-pill.expanded .expanded-view {
+  display: flex;
+}
+
+.avatar-ring {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatar-ring img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.spinning {
+  animation: spin 14s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.compact-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f4f4f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.compact-sub {
+  color: #a1a1aa;
+  font-weight: 400;
+  margin-left: 4px;
+}
+
+.eq-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2.5px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.eq-bars span {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--accent-text);
+  transform-origin: bottom;
+}
+
+.eq-bars span:nth-child(1) {
+  animation: eq 0.85s ease-in-out infinite;
+}
+.eq-bars span:nth-child(2) {
+  background: var(--accent);
+  animation: eq 0.65s ease-in-out 0.15s infinite;
+}
+.eq-bars span:nth-child(3) {
+  animation: eq 0.95s ease-in-out 0.3s infinite;
+}
+.eq-bars span:nth-child(4) {
+  background: var(--accent);
+  animation: eq 0.72s ease-in-out 0.08s infinite;
+}
+
+@keyframes eq {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.btn {
+  border: 0;
+  background: transparent;
+  color: #d4d4d8;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+  padding: 0;
+}
+
+.btn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.btn:active {
+  transform: scale(0.92);
+}
+
+.btn-ctrl {
+  width: 32px;
+  height: 32px;
+}
+
+.btn-play {
+  width: 36px;
+  height: 36px;
+  background: #ffffff;
+  color: #09090b;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.btn-play:hover {
+  background: #ffffff;
+  color: #09090b;
+  transform: scale(1.05);
+}
+
+.center-card {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.exp-cover {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: #27272a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.exp-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.track-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.track-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-artist {
+  font-size: 11px;
+  color: #a1a1aa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.time-txt {
+  font-size: 10px;
+  color: #a1a1aa;
+  font-variant-numeric: tabular-nums;
+  width: 32px;
+  flex-shrink: 0;
+}
+
+.time-txt.right {
+  text-align: right;
+}
+
+.bar-hit {
+  flex: 1;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.bar-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 9999px;
+  background: #ffffff;
+  transition: background-color 140ms ease;
+}
+
+.bar-hit:hover .bar-fill {
+  background: var(--accent-text);
+}
+
+.right-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vol-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.vol-hit {
+  width: 48px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.pill-btn {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.05);
+  color: #a1a1aa;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pill-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.pill-btn.mixing {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #6ee7b7;
+}
+
+.icon-sq {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.06);
+  color: #d4d4d8;
+}
+
+.icon-sq.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.like-btn.liked {
+  color: var(--accent-text);
+}
+
+.hidden {
+  display: none !important;
+}
+
+[data-perf="light"] .island-pill {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(12, 12, 16, 0.96);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+[data-perf="light"] .ambient-bg {
+  display: none !important;
+}
