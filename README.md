@@ -101,12 +101,3 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
----
-
-## Publicar una nueva actualización
-
-Para compilar una nueva versión, generar `SHA256SUMS.txt` y publicarla en GitHub Releases:
-
-```powershell
-.\scripts\publish_release.ps1 -Auto -Notes "Resumen de mejoras y correcciones"
-```
