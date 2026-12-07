@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use librespot_core::config::SessionConfig;
 use librespot_core::{Session, SpotifyId, SpotifyUri};
 use librespot_metadata::audio::AudioFileFormat;
 use librespot_metadata::{Metadata, Track as SpotMetaTrack};
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,16 +43,17 @@ const TITLE_BRIDGE_PREFIX: &str = "__SONORA_SP__:";
 
 fn fallback_pathfinder_hash(op: &str) -> Option<&'static str> {
     match op {
-        "home" => Some("d62af2714f2623c92319be989c6c84f9aa0e5578f60c38710018a706980268bc"),
-        "libraryV3" => Some("17d801ba80f3a3d7405966641818c334fe32158f97e9e8b38f1a92f764345df9"),
+        "home" => Some("e8cedfc1aa7cc8bad7a83a3f39456164fbca7eb92dd626640a5910991ec898c0"),
+        "libraryV3" => Some("83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c"),
         "fetchLibraryTracks" => Some("087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240"),
-        "fetchPlaylist" => Some("19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d"),
-        "getAlbum" => Some("46ae954ef2d2fe7732b4b2b4022157b2e18b7ea84f70591ceb164e4de1b5d5d3"),
-        "queryArtistOverview" => Some("35648a112beb1794e39ab931365f6ae4a8d45e65396d641eeda94e4003d41497"),
-        "searchDesktop" => Some("75bbf6bfcfdf85b8fc828417bfad92b7cd66bf7f556d85670f4da8292373ebec"),
-        "profileAttributes" => Some("53a39a07814c6b17f6e9a9b9f55e99b8b4b71a18b8d0c7e62c8a28f4e2a03c14"),
-        "addToLibrary" => Some("a3c1ff58e6a36fec5fe1e3a193dc95d9071d96b9ba53c5ba9c1494fb1ee73915"),
-        "removeFromLibrary" => Some("a3c1ff58e6a36fec5fe1e3a193dc95d9071d96b9ba53c5ba9c1494fb1ee73915"),
+        "fetchPlaylist" => Some("9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"),
+        "getAlbum" => Some("0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"),
+        "queryArtistOverview" => Some("eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"),
+        "searchDesktop" => Some("dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc"),
+        "profileAttributes" => Some("08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0"),
+        "addToLibrary" => Some("896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"),
+        "removeFromLibrary" => Some("896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"),
+        "getTrack" => Some("e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"),
         _ => None,
     }
 }
@@ -395,8 +397,12 @@ pub struct SpotifyProvider {
     pub http: Client,
     app_handle: Arc<OnceLock<AppHandle>>,
     refresh_lock: Arc<Mutex<()>>,
+    hash_refresh_lock: Arc<Mutex<()>>,
+    last_hash_refresh: Arc<AtomicU64>,
     librespot_session: Arc<Mutex<Option<Session>>>,
+    librespot_cooldown_until: Arc<AtomicU64>,
     ogg_cache: Arc<Mutex<OggMemoryCache>>,
+    track_cache: Arc<RwLock<HashMap<String, Track>>>,
 }
 
 impl SpotifyProvider {
@@ -412,8 +418,12 @@ impl SpotifyProvider {
             http,
             app_handle: Arc::new(OnceLock::new()),
             refresh_lock: Arc::new(Mutex::new(())),
+            hash_refresh_lock: Arc::new(Mutex::new(())),
+            last_hash_refresh: Arc::new(AtomicU64::new(0)),
             librespot_session: Arc::new(Mutex::new(None)),
+            librespot_cooldown_until: Arc::new(AtomicU64::new(0)),
             ogg_cache: Arc::new(Mutex::new(OggMemoryCache::new(6))),
+            track_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -439,7 +449,9 @@ impl SpotifyProvider {
                 s.shutdown();
             }
         }
+        self.librespot_cooldown_until.store(0, Ordering::Relaxed);
         self.ogg_cache.lock().await.clear();
+        self.track_cache.write().await.clear();
         clear_spotify_session_file()?;
         if let Ok(wv_dir) = spotify_webview_dir() {
             let _ = fs::remove_dir_all(&wv_dir);
@@ -592,30 +604,122 @@ impl SpotifyProvider {
         Ok((access, client_tok, app_ver))
     }
 
-    async fn pathfinder_query(&self, op_name: &str, variables: Value) -> Result<Value, String> {
-        let hash = {
+    async fn resolve_pathfinder_hash(&self, op_name: &str) -> Result<String, String> {
+        {
             let guard = self.session.read().await;
-            guard
-                .operation_hashes
-                .get(op_name)
-                .cloned()
-                .or_else(|| fallback_pathfinder_hash(op_name).map(|s| s.to_string()))
+            if let Some(h) = guard.operation_hashes.get(op_name) {
+                return Ok(h.clone());
+            }
         }
-        .ok_or_else(|| format!("No hay hash Pathfinder disponible para {op_name}"))?;
+        if let Some(h) = fallback_pathfinder_hash(op_name) {
+            return Ok(h.to_string());
+        }
+        let _ = self.refresh_pathfinder_hashes(false).await;
+        {
+            let guard = self.session.read().await;
+            if let Some(h) = guard.operation_hashes.get(op_name) {
+                return Ok(h.clone());
+            }
+        }
+        Err(format!("No hay hash Pathfinder disponible para {op_name}"))
+    }
 
-        let body = json!({
-            "variables": variables,
-            "operationName": op_name,
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": hash
+    pub async fn refresh_pathfinder_hashes(&self, force: bool) -> Result<usize, String> {
+        let _guard = self.hash_refresh_lock.lock().await;
+        let now = now_secs();
+        let last = self.last_hash_refresh.load(Ordering::Relaxed);
+        if !force && now.saturating_sub(last) < 30 {
+            return Ok(0);
+        }
+
+        let html = self
+            .http
+            .get(SPOTIFY_WEB_PLAYER_URL)
+            .send()
+            .await
+            .map_err(|e| format!("Failed fetching open.spotify.com: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading open.spotify.com HTML: {e}"))?;
+
+        let wp_re = Regex::new(
+            r#"https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[a-f0-9]+\.js"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let wp_url = wp_re
+            .find(&html)
+            .map(|m| m.as_str().to_string())
+            .ok_or_else(|| "Could not find web-player bundle URL".to_string())?;
+
+        let wp_js = self
+            .http
+            .get(&wp_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed fetching web-player bundle: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading web-player bundle: {e}"))?;
+
+        let mut discovered = extract_pathfinder_hashes(&wp_js);
+
+        if let Ok(cid_re) = Regex::new(r#"(\d+):"xpui-routes-search""#) {
+            if let Some(cid) = cid_re
+                .captures(&wp_js)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+            {
+                let hash_pat = format!(r#"\b{}:"([a-f0-9]+)""#, regex::escape(&cid));
+                if let Ok(ch_re) = Regex::new(&hash_pat) {
+                    if let Some(ch_hash) = ch_re
+                        .captures(&wp_js)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().to_string())
+                    {
+                        let search_js_url = format!(
+                            "https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.{ch_hash}.js"
+                        );
+                        if let Ok(resp) = self.http.get(&search_js_url).send().await {
+                            if let Ok(search_js) = resp.text().await {
+                                discovered.extend(extract_pathfinder_hashes(&search_js));
+                            }
+                        }
+                    }
                 }
             }
-        });
+        }
 
-        for attempt in 0..2 {
+        self.last_hash_refresh.store(now_secs(), Ordering::Relaxed);
+        let count = discovered.len();
+        if count > 0 {
+            let mut guard = self.session.write().await;
+            for (k, v) in discovered {
+                guard.operation_hashes.insert(k, v);
+            }
+            let _ = save_spotify_session(&guard);
+        }
+
+        Ok(count)
+    }
+
+    async fn pathfinder_query(&self, op_name: &str, variables: Value) -> Result<Value, String> {
+        let mut refreshed_hashes = false;
+
+        for attempt in 0..3 {
+            let hash = self.resolve_pathfinder_hash(op_name).await?;
+            let body = json!({
+                "variables": variables,
+                "operationName": op_name,
+                "extensions": {
+                    "persistedQuery": {
+                        "version": 1,
+                        "sha256Hash": hash
+                    }
+                }
+            });
+
             let (token, client_tok, app_ver) = self.ensure_valid_token().await?;
+            let mut should_retry = false;
 
             for endpoint in [PATHFINDER_V1_URL, PATHFINDER_V2_URL] {
                 let resp = self
@@ -637,6 +741,7 @@ impl SpotifyProvider {
                     if attempt == 0 {
                         if let Some(app) = self.app_handle.get().cloned() {
                             if self.refresh_spotify_web_token(app).await.is_ok() {
+                                should_retry = true;
                                 break;
                             }
                         }
@@ -649,21 +754,50 @@ impl SpotifyProvider {
 
                 let txt = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
+                    if !refreshed_hashes && txt.contains("PersistedQuery") {
+                        refreshed_hashes = true;
+                        let _ = self.refresh_pathfinder_hashes(true).await;
+                        should_retry = true;
+                        break;
+                    }
                     return Err(format!("Spotify Pathfinder {op_name} HTTP {status}: {txt}"));
                 }
+
                 let parsed: Value = serde_json::from_str(&txt)
                     .map_err(|e| format!("Spotify Pathfinder JSON error: {e}"))?;
+
                 if let Some(errs) = parsed.get("errors").and_then(|e| e.as_array()) {
-                    if !errs.is_empty() && parsed.get("data").is_none_or(|d| d.is_null()) {
+                    if !errs.is_empty() {
                         let msg = errs
                             .first()
                             .and_then(|e| e.get("message"))
                             .and_then(|m| m.as_str())
                             .unwrap_or("Pathfinder error");
-                        return Err(format!("Spotify Pathfinder {op_name}: {msg}"));
+                        let data_empty = parsed
+                            .get("data")
+                            .is_none_or(|d| d.is_null() || d.as_object().is_some_and(|o| o.is_empty()));
+                        if !refreshed_hashes && msg.contains("PersistedQuery") {
+                            refreshed_hashes = true;
+                            let _ = self.refresh_pathfinder_hashes(true).await;
+                            should_retry = true;
+                            break;
+                        }
+                        if data_empty {
+                            return Err(format!("Spotify Pathfinder {op_name}: {msg}"));
+                        }
                     }
                 }
                 return Ok(parsed);
+            }
+
+            if !should_retry && !refreshed_hashes {
+                refreshed_hashes = true;
+                if self.refresh_pathfinder_hashes(true).await.is_ok() {
+                    continue;
+                }
+            }
+            if !should_retry {
+                break;
             }
         }
 
@@ -989,6 +1123,8 @@ impl SpotifyProvider {
             })
             .unwrap_or_default();
 
+        self.cache_tracks(&tracks).await;
+
         Ok(Playlist {
             id: clean_id.to_string(),
             title,
@@ -1061,6 +1197,8 @@ impl SpotifyProvider {
             })
             .unwrap_or_default();
 
+        self.cache_tracks(&tracks).await;
+
         Ok(Album {
             id: clean_id.to_string(),
             title,
@@ -1118,6 +1256,8 @@ impl SpotifyProvider {
             })
             .unwrap_or_default();
 
+        self.cache_tracks(&top_songs).await;
+
         let albums: Vec<MediaItem> = art
             .pointer("/discography/albums/items")
             .and_then(|v| v.as_array())
@@ -1166,21 +1306,159 @@ impl SpotifyProvider {
         })
     }
 
+    async fn cache_tracks(&self, tracks: &[Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut guard = self.track_cache.write().await;
+        if guard.len() > 2000 {
+            guard.clear();
+        }
+        for t in tracks {
+            if !t.id.is_empty() {
+                guard.insert(t.id.clone(), t.clone());
+            }
+        }
+    }
+
+    async fn cache_media_tracks(&self, items: &[MediaItem]) {
+        let mut tracks = Vec::new();
+        for item in items {
+            if item.item_type == "track" && !item.id.is_empty() {
+                tracks.push(Track {
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    artists: item.artists.clone(),
+                    album: item.album.clone(),
+                    duration_seconds: item.duration_seconds,
+                    duration_text: item.duration_text.clone(),
+                    thumbnail_url: item.thumbnail_url.clone(),
+                    like_status: None,
+                    set_video_id: None,
+                    playlist_id: None,
+                    is_explicit: false,
+                    provider: ProviderKind::Spotify,
+                    provider_uri: format!("spotify:track:{}", item.id),
+                    isrc: None,
+                    quality_badge: None,
+                });
+            }
+        }
+        self.cache_tracks(&tracks).await;
+    }
+
+    async fn fetch_track_via_embed(&self, clean_id: &str) -> Result<Track, String> {
+        let embed_url = format!("https://open.spotify.com/embed/track/{clean_id}");
+        let html = self
+            .http
+            .get(&embed_url)
+            .send()
+            .await
+            .map_err(|e| format!("Spotify embed request failed: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("Spotify embed read failed: {e}"))?;
+
+        let re = Regex::new(r#"(?s)<script id="__NEXT_DATA__" type="application/json">(.*?)</script>"#)
+            .map_err(|e| e.to_string())?;
+        let json_str = re
+            .captures(&html)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .ok_or_else(|| "Missing __NEXT_DATA__ in Spotify embed".to_string())?;
+
+        let parsed: Value = serde_json::from_str(json_str)
+            .map_err(|e| format!("Invalid Spotify embed JSON: {e}"))?;
+        let entity = parsed
+            .pointer("/props/pageProps/state/data/entity")
+            .ok_or_else(|| "Missing entity in Spotify embed JSON".to_string())?;
+
+        let title = entity
+            .get("name")
+            .or_else(|| entity.get("title"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Missing title in Spotify embed entity".to_string())?
+            .to_string();
+
+        let artists: Vec<ArtistRef> = entity
+            .get("artists")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        let name = a.get("name").and_then(|n| n.as_str())?.to_string();
+                        let id = a.get("uri").and_then(|u| u.as_str()).map(id_from_uri);
+                        Some(ArtistRef { id, name })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let duration_ms = entity.get("duration").and_then(|d| d.as_u64());
+        let duration_seconds = duration_ms.map(|ms| ms / 1000);
+        let duration_text = duration_ms.map(format_duration_ms);
+        let thumbnail_url = pick_pf_cover(entity.pointer("/visualIdentity/image"));
+
+        Ok(Track {
+            id: clean_id.to_string(),
+            title,
+            artists,
+            album: None,
+            duration_seconds,
+            duration_text,
+            thumbnail_url,
+            like_status: None,
+            set_video_id: None,
+            playlist_id: None,
+            is_explicit: entity
+                .get("isExplicit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            provider: ProviderKind::Spotify,
+            provider_uri: format!("spotify:track:{clean_id}"),
+            isrc: None,
+            quality_badge: Some("160k OPUS".to_string()),
+        })
+    }
+
     pub async fn get_track_info(&self, id: &str) -> Result<Track, String> {
         let clean_id = id.strip_prefix("spotify:track:").unwrap_or(id);
-        let res = self.search(clean_id).await?;
-        if let Some(exact) = res.tracks.iter().find(|t| t.id == clean_id) {
-            return Ok(exact.clone());
+
+        if let Some(cached) = self.track_cache.read().await.get(clean_id).cloned() {
+            return Ok(cached);
         }
-        res.tracks
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("No se encontró la pista {clean_id} en Spotify"))
+
+        if let Ok(tr) = self.fetch_track_via_embed(clean_id).await {
+            self.cache_tracks(std::slice::from_ref(&tr)).await;
+            return Ok(tr);
+        }
+
+        if let Ok(val) = self
+            .pathfinder_query(
+                "getTrack",
+                json!({ "uri": format!("spotify:track:{clean_id}") }),
+            )
+            .await
+        {
+            let td = val.pointer("/data/trackUnion").unwrap_or(&Value::Null);
+            let is_premium = self.is_premium_active().await;
+            if let Some(tr) = parse_pf_track(td, is_premium) {
+                self.cache_tracks(std::slice::from_ref(&tr)).await;
+                return Ok(tr);
+            }
+        }
+
+        Err(format!("No se encontró la pista {clean_id} en Spotify"))
     }
 
     pub async fn is_premium_active(&self) -> bool {
         let cur = self.session.read().await;
         cur.is_authenticated() && cur.account.as_ref().is_some_and(|a| a.is_premium)
+    }
+
+    pub fn is_librespot_in_cooldown(&self) -> bool {
+        self.librespot_cooldown_until.load(Ordering::Relaxed) > now_secs()
     }
 
     /// Resolves decrypted 320 kbps Ogg Vorbis audio bytes via librespot ONLY for verified Premium accounts.
@@ -1195,6 +1473,12 @@ impl SpotifyProvider {
             return Err("SPOTIFY_FREE_ACCOUNT".to_string());
         }
 
+        let now = now_secs();
+        let cooldown = self.librespot_cooldown_until.load(Ordering::Relaxed);
+        if cooldown > now {
+            return Err("librespot cooldown active; using YouTube Music stream fallback".to_string());
+        }
+
         let (token, _, _) = self.ensure_valid_token().await?;
 
         let session = {
@@ -1203,14 +1487,36 @@ impl SpotifyProvider {
                 if !existing.is_invalid() {
                     existing.clone()
                 } else {
-                    let s = Self::connect_librespot(&token).await?;
-                    *guard = Some(s.clone());
-                    s
+                    match tokio::time::timeout(Duration::from_secs(5), Self::connect_librespot(&token)).await {
+                        Ok(Ok(s)) => {
+                            *guard = Some(s.clone());
+                            s
+                        }
+                        Ok(Err(e)) => {
+                            self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                            return Err("librespot connect timed out".to_string());
+                        }
+                    }
                 }
             } else {
-                let s = Self::connect_librespot(&token).await?;
-                *guard = Some(s.clone());
-                s
+                match tokio::time::timeout(Duration::from_secs(5), Self::connect_librespot(&token)).await {
+                    Ok(Ok(s)) => {
+                        *guard = Some(s.clone());
+                        s
+                    }
+                    Ok(Err(e)) => {
+                        self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                        return Err("librespot connect timed out".to_string());
+                    }
+                }
             }
         };
 
@@ -1218,9 +1524,17 @@ impl SpotifyProvider {
             .map_err(|e| format!("Invalid Spotify track id '{clean_id}': {e}"))?;
         let track_uri = SpotifyUri::Track { id: spot_id };
 
-        let meta = SpotMetaTrack::get(&session, &track_uri)
-            .await
-            .map_err(|e| format!("librespot metadata error for {clean_id}: {e}"))?;
+        let meta = match tokio::time::timeout(Duration::from_secs(5), SpotMetaTrack::get(&session, &track_uri)).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                return Err(format!("librespot metadata error for {clean_id}: {e}"));
+            }
+            Err(_) => {
+                self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                return Err(format!("librespot metadata timed out for {clean_id}"));
+            }
+        };
 
         let (file_id, badge) = meta
             .files
@@ -1346,6 +1660,7 @@ impl MusicProvider for SpotifyProvider {
                                 .unwrap_or_default();
 
                             if !items.is_empty() {
+                                self.cache_media_tracks(&items).await;
                                 sections.push(HomeSection {
                                     title,
                                     strapline: if idx == 0 {
@@ -1437,6 +1752,8 @@ impl MusicProvider for SpotifyProvider {
                 })
                 .unwrap_or_default();
 
+            self.cache_tracks(&tracks).await;
+
             Ok(tracks)
         })
     }
@@ -1463,6 +1780,9 @@ impl MusicProvider for SpotifyProvider {
                         "includeAudiobooks": false,
                         "includeArtistHasConcertsField": false,
                         "includePreReleases": false,
+                        "includeAlbumPreReleases": false,
+                        "includeAuthors": false,
+                        "includeEpisodeContentRatingsV2": false,
                         "includeLocalConcertsField": false
                     }),
                 )
@@ -1477,19 +1797,24 @@ impl MusicProvider for SpotifyProvider {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|e| {
-                            let td = e.pointer("/item/data").unwrap_or(e);
+                            let td = e.pointer("/item/data").or_else(|| e.get("data")).unwrap_or(e);
                             parse_pf_track(td, is_premium)
                         })
                         .collect()
                 })
                 .unwrap_or_default();
 
+            self.cache_tracks(&tracks).await;
+
             let albums: Vec<MediaItem> = res
                 .pointer("/albumsV2/items")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|e| parse_pf_album_item(e.get("data").unwrap_or(e)))
+                        .filter_map(|e| {
+                            let ad = e.pointer("/item/data").or_else(|| e.get("data")).unwrap_or(e);
+                            parse_pf_album_item(ad)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1499,7 +1824,10 @@ impl MusicProvider for SpotifyProvider {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|e| parse_pf_artist_item(e.get("data").unwrap_or(e)))
+                        .filter_map(|e| {
+                            let ad = e.pointer("/item/data").or_else(|| e.get("data")).unwrap_or(e);
+                            parse_pf_artist_item(ad)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1509,7 +1837,10 @@ impl MusicProvider for SpotifyProvider {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|e| parse_pf_playlist_item(e.get("data").unwrap_or(e)))
+                        .filter_map(|e| {
+                            let pd = e.pointer("/item/data").or_else(|| e.get("data")).unwrap_or(e);
+                            parse_pf_playlist_item(pd)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1709,6 +2040,7 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
             needs_cookie_clear: false,
         };
 
+        provider_task.librespot_cooldown_until.store(0, Ordering::Relaxed);
         *provider_task.session.write().await = data.clone();
         let _ = save_spotify_session(&data);
 
@@ -1984,6 +2316,19 @@ fn parse_pf_artist_item(v: &Value) -> Option<MediaItem> {
     })
 }
 
+fn extract_pathfinder_hashes(js: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(re) = Regex::new(r#""([a-zA-Z0-9_-]+)"\s*,\s*"(?:query|mutation)"\s*,\s*"([a-f0-9]{64})""#) else {
+        return map;
+    };
+    for cap in re.captures_iter(js) {
+        if let (Some(op), Some(hash)) = (cap.get(1), cap.get(2)) {
+            map.insert(op.as_str().to_string(), hash.as_str().to_string());
+        }
+    }
+    map
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2035,5 +2380,22 @@ mod tests {
 
         let tr_free = parse_pf_track(&sample, false).expect("track should parse");
         assert_eq!(tr_free.quality_badge.as_deref(), Some("160k OPUS"));
+    }
+
+    #[test]
+    fn extracts_pathfinder_operation_hashes_from_bundle_js() {
+        let js = r#"
+            a=new P.l("searchDesktop","query","dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",null);
+            b=new P.l("addToLibrary","mutation","896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",null);
+        "#;
+        let hashes = extract_pathfinder_hashes(js);
+        assert_eq!(
+            hashes.get("searchDesktop").map(String::as_str),
+            Some("dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc")
+        );
+        assert_eq!(
+            hashes.get("addToLibrary").map(String::as_str),
+            Some("896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148")
+        );
     }
 }

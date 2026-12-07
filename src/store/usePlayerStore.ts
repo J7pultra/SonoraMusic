@@ -349,6 +349,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         set({ isPlaying: playing, loadingTrackId: null });
         const tr = get().currentTrack();
         syncSystemPlayback(tr, playing, audioEngine.getCurrentTime(), get().duration, true);
+        if (playing && tr && trackProvider(tr) === "spotify") {
+          void api
+            .getTrackQualityBadge(tr.id, "spotify")
+            .then((badge) => {
+              if (badge && get().currentTrack()?.id === tr.id) {
+                set({ currentQualityBadge: badge });
+              }
+            })
+            .catch(() => {});
+        }
       },
       onEnded: () => {
         if (applePlayer.isActive()) return;

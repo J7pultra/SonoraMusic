@@ -1,6 +1,6 @@
 [package]
 name = "sonora-ytm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sonora - Cliente nativo de YouTube Music para Windows"
 authors = ["Sonora"]
 edition = "2021"

@@ -577,7 +577,10 @@ pub async fn get_track_quality_badge(
     match kind {
         ProviderKind::Spotify => {
             let s = state.spotify.session_state().read().await.clone();
-            if s.is_authenticated() && s.account.as_ref().is_some_and(|a| a.is_premium) {
+            if s.is_authenticated()
+                && s.account.as_ref().is_some_and(|a| a.is_premium)
+                && !state.spotify.is_librespot_in_cooldown()
+            {
                 return Ok(Some("320k OGG".to_string()));
             }
             return Ok(Some("160k OPUS".to_string()));

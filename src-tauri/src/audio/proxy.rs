@@ -197,6 +197,46 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
         .await;
 }
 
+async fn resolve_ytm_match_and_serve(
+    state: &AudioProxyState,
+    meta: &crate::models::Track,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let artist = meta
+        .artists
+        .first()
+        .map(|a| a.name.as_str())
+        .unwrap_or("");
+    let query = if artist.is_empty() {
+        meta.title.clone()
+    } else {
+        format!("{artist} - {}", meta.title)
+    };
+
+    let mut best_track = match state
+        .innertube
+        .search(&query, Some("songs".to_string()), None)
+        .await
+    {
+        Ok(res) => res.tracks.into_iter().next(),
+        Err(_) => None,
+    };
+
+    if best_track.is_none() {
+        let Ok(unfiltered) = state.innertube.search(&query, None, None).await else {
+            return empty_error(StatusCode::BAD_GATEWAY);
+        };
+        best_track = unfiltered.tracks.into_iter().next();
+    }
+
+    let Some(track) = best_track else {
+        return empty_error(StatusCode::NOT_FOUND);
+    };
+
+    serve_ytm_stream(state, track.id, method, headers).await
+}
+
 async fn handle_spotify_stream(
     State(state): State<AudioProxyState>,
     Path(track_id): Path<String>,
@@ -236,7 +276,7 @@ async fn handle_spotify_stream(
         }
     }
 
-    // Priority #3: Spotify Free account fallback via catalog metadata -> YouTube Music audio stream
+    // Priority #3: Spotify Free/fallback via catalog metadata -> YouTube Music audio stream
     let meta = match state.spotify.get_track_info(&track_id).await {
         Ok(m) => m,
         Err(e) => {
@@ -245,30 +285,7 @@ async fn handle_spotify_stream(
         }
     };
 
-    let artist = meta
-        .artists
-        .first()
-        .map(|a| a.name.as_str())
-        .unwrap_or("");
-    let query = if artist.is_empty() {
-        meta.title.clone()
-    } else {
-        format!("{artist} - {}", meta.title)
-    };
-
-    let Ok(search_res) = state
-        .innertube
-        .search(&query, Some("songs".to_string()), None)
-        .await
-    else {
-        return empty_error(StatusCode::BAD_GATEWAY);
-    };
-
-    let Some(best_track) = search_res.tracks.into_iter().next() else {
-        return empty_error(StatusCode::NOT_FOUND);
-    };
-
-    serve_ytm_stream(&state, best_track.id, method, headers).await
+    resolve_ytm_match_and_serve(&state, &meta, method, headers).await
 }
 
 async fn handle_apple_stream(
@@ -305,30 +322,7 @@ async fn handle_apple_stream(
         }
     };
 
-    let artist = meta
-        .artists
-        .first()
-        .map(|a| a.name.as_str())
-        .unwrap_or("");
-    let query = if artist.is_empty() {
-        meta.title.clone()
-    } else {
-        format!("{artist} - {}", meta.title)
-    };
-
-    let Ok(search_res) = state
-        .innertube
-        .search(&query, Some("songs".to_string()), None)
-        .await
-    else {
-        return empty_error(StatusCode::BAD_GATEWAY);
-    };
-
-    let Some(best_track) = search_res.tracks.into_iter().next() else {
-        return empty_error(StatusCode::NOT_FOUND);
-    };
-
-    serve_ytm_stream(&state, best_track.id, method, headers).await
+    resolve_ytm_match_and_serve(&state, &meta, method, headers).await
 }
 
 async fn handle_stream(

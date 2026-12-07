@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Play, Search, X } from "lucide-react";
 import { MediaCard } from "../components/MediaCard";
@@ -34,10 +34,11 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [results, setResults] = useState<SearchResults | null>(null);
   const [loading, setLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const { playTrack } = usePlayerStore();
-  const { navigate } = useUiStore();
+  const { navigate, showToast } = useUiStore();
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -67,9 +68,14 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
     setSubmittedQuery(trimmed);
     setShowSuggestions(false);
     setLoading(true);
+    setSearchError(null);
     try {
       const res = await api.searchMusic(trimmed, f === "all" ? null : f, null);
       setResults(res);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e || "No se pudo completar la búsqueda");
+      setSearchError(msg);
+      showToast(msg);
     } finally {
       setLoading(false);
     }
@@ -229,7 +235,7 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
         </div>
       )}
 
-      {!results && !loading && (
+      {!results && !loading && !searchError && (
         <div className="py-16 text-center text-sm text-zinc-500">
           Explora el catálogo completo de{" "}
           {activeProvider === "spotify"
@@ -240,6 +246,25 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
           .
         </div>
       )}
+
+      {searchError && !loading && (
+        <div className="py-16 text-center space-y-2">
+          <div className="text-sm text-zinc-300">No se pudo completar la búsqueda</div>
+          <div className="text-xs text-zinc-500 max-w-md mx-auto">{searchError}</div>
+        </div>
+      )}
+
+      {results &&
+        !loading &&
+        !results.topResult &&
+        results.tracks.length === 0 &&
+        results.albums.length === 0 &&
+        results.artists.length === 0 &&
+        results.playlists.length === 0 && (
+          <div className="py-16 text-center text-sm text-zinc-500">
+            No se encontraron resultados para «{submittedQuery}».
+          </div>
+        )}
 
       {results && (
         <div className="space-y-8">
