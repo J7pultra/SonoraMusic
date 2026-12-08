@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -65,6 +66,7 @@ pub fn clear_apple_session_file() -> Result<(), String> {
 pub struct AppleMusicProvider {
     http: Client,
     session: SharedAppleSession,
+    track_cache: Arc<RwLock<HashMap<String, Track>>>,
 }
 
 impl AppleMusicProvider {
@@ -73,7 +75,26 @@ impl AppleMusicProvider {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("Failed creating Apple Music HTTP client");
-        Self { http, session }
+        Self {
+            http,
+            session,
+            track_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    async fn cache_tracks(&self, tracks: &[Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut guard = self.track_cache.write().await;
+        if guard.len() > 2500 {
+            guard.clear();
+        }
+        for t in tracks {
+            if !t.id.is_empty() {
+                guard.insert(t.id.clone(), t.clone());
+            }
+        }
     }
 
     pub fn session_state(&self) -> &SharedAppleSession {
@@ -126,13 +147,12 @@ impl AppleMusicProvider {
 
     async fn ensure_dev_token(&self) -> Result<(String, String, String), String> {
         let mut s = self.session.read().await.clone();
-        if s.media_user_token.trim().is_empty() {
-            return Err("Sin sesión activa en Apple Music".to_string());
-        }
         if s.developer_token.trim().is_empty() {
             let dev = Self::fetch_developer_token(&self.http).await?;
             s.developer_token = dev;
-            let _ = save_apple_session(&s);
+            if s.is_authenticated() {
+                let _ = save_apple_session(&s);
+            }
             *self.session.write().await = s.clone();
         }
         let sf = if s.storefront.is_empty() {
@@ -145,19 +165,26 @@ impl AppleMusicProvider {
 
     async fn amp_get(&self, path: &str) -> Result<Value, String> {
         let (dev_tok, mut user_tok, _sf) = self.ensure_dev_token().await?;
+        if path.starts_with("/me") && user_tok.trim().is_empty() {
+            return Err("Sin sesión activa en Apple Music".to_string());
+        }
         let url = if path.starts_with("http") {
             path.to_string()
         } else {
             format!("{APPLE_AMP_BASE}{path}")
         };
 
-        let mut resp = self
+        let mut req = self
             .http
             .get(&url)
             .bearer_auth(&dev_tok)
-            .header("Music-User-Token", &user_tok)
             .header("Origin", "https://music.apple.com")
-            .header("Referer", "https://music.apple.com/")
+            .header("Referer", "https://music.apple.com/");
+        if !user_tok.trim().is_empty() {
+            req = req.header("Music-User-Token", &user_tok);
+        }
+
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("Apple Music API error: {e}"))?;
@@ -170,13 +197,16 @@ impl AppleMusicProvider {
                     user_tok = guard.media_user_token.clone();
                     let _ = save_apple_session(&guard);
                 }
-                resp = self
+                let mut retry = self
                     .http
                     .get(&url)
                     .bearer_auth(&fresh_dev)
-                    .header("Music-User-Token", &user_tok)
                     .header("Origin", "https://music.apple.com")
-                    .header("Referer", "https://music.apple.com/")
+                    .header("Referer", "https://music.apple.com/");
+                if !user_tok.trim().is_empty() {
+                    retry = retry.header("Music-User-Token", &user_tok);
+                }
+                resp = retry
                     .send()
                     .await
                     .map_err(|e| format!("Apple Music retry error: {e}"))?;
@@ -206,6 +236,7 @@ impl AppleMusicProvider {
         }
 
         let mut is_premium = false;
+        let mut explicit_inactive = false;
         let mut plan_label = "Gratis".to_string();
         if let Ok(sub_val) = self.amp_get("/me/account/subscription").await {
             let active = sub_val
@@ -227,9 +258,13 @@ impl AppleMusicProvider {
             {
                 is_premium = true;
                 plan_label = "Premium".to_string();
+            } else if serialized.contains("\"active\":false")
+                || serialized.contains("\"active\": false")
+            {
+                explicit_inactive = true;
             }
         }
-        if !is_premium && self.amp_get("/me/library/songs?limit=1").await.is_ok() {
+        if !is_premium && !explicit_inactive && self.amp_get("/me/library/songs?limit=1").await.is_ok() {
             // If library endpoint succeeds with Apple Music Cloud Library access, subscription is active
             is_premium = true;
             plan_label = "Premium".to_string();
@@ -294,6 +329,8 @@ impl AppleMusicProvider {
                 }
             }
         }
+
+        self.cache_tracks(&history).await;
 
         Ok(LibraryData {
             playlists,
@@ -381,6 +418,7 @@ impl AppleMusicProvider {
                 }
             }
         }
+        self.cache_tracks(&tracks).await;
 
         Ok(Playlist {
             id: id.to_string(),
@@ -512,18 +550,49 @@ impl AppleMusicProvider {
     }
 
     pub async fn get_track_info(&self, id: &str) -> Result<Track, String> {
+        if let Some(cached) = self.track_cache.read().await.get(id).cloned() {
+            if cached.isrc.is_some() {
+                return Ok(cached);
+            }
+            if !id.starts_with("i.") {
+                return Ok(cached);
+            }
+        }
+
         let (_, _, sf) = self.ensure_dev_token().await?;
         let path = if id.starts_with("i.") {
-            format!("/me/library/songs/{id}")
+            format!("/me/library/songs/{id}?include=catalog")
         } else {
             format!("/catalog/{sf}/songs/{id}")
         };
         let val = self.amp_get(&path).await?;
-        val.get("data")
+        let mut track = val
+            .get("data")
             .and_then(|d| d.as_array())
             .and_then(|a| a.first())
             .and_then(parse_apple_track)
-            .ok_or_else(|| format!("No se encontró información de pista Apple {id}"))
+            .ok_or_else(|| format!("No se encontró información de pista Apple {id}"))?;
+
+        if track.isrc.is_none() && !track.provider_uri.trim().is_empty() && !track.provider_uri.starts_with("i.") {
+            let cat_id = track.provider_uri.clone();
+            if let Ok(cat_val) = self.amp_get(&format!("/catalog/{sf}/songs/{cat_id}")).await {
+                if let Some(cat_tr) = cat_val
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(parse_apple_track)
+                {
+                    track.isrc = cat_tr.isrc;
+                    if track.duration_seconds.is_none() {
+                        track.duration_seconds = cat_tr.duration_seconds;
+                        track.duration_text = cat_tr.duration_text;
+                    }
+                }
+            }
+        }
+
+        self.cache_tracks(std::slice::from_ref(&track)).await;
+        Ok(track)
     }
 }
 
@@ -620,12 +689,15 @@ impl MusicProvider for AppleMusicProvider {
 
     fn get_liked_tracks(&self) -> BoxFuture<'_, Result<Vec<Track>, String>> {
         Box::pin(async move {
-            let val = self.amp_get("/me/library/songs?limit=100").await?;
-            let tracks = val
+            let Ok(val) = self.amp_get("/me/library/songs?limit=100").await else {
+                return Ok(Vec::new());
+            };
+            let tracks: Vec<Track> = val
                 .get("data")
                 .and_then(|d| d.as_array())
                 .map(|arr| arr.iter().filter_map(parse_apple_track).collect())
                 .unwrap_or_default();
+            self.cache_tracks(&tracks).await;
             Ok(tracks)
         })
     }

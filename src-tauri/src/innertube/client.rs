@@ -523,10 +523,14 @@ impl InnerTubeClient {
         artist: &str,
         duration_seconds: Option<u64>,
     ) -> Result<LyricsData, String> {
-        let (_, lyrics_browse_id) = self
-            .get_next_queue(video_id, None)
-            .await
-            .unwrap_or((Vec::new(), None));
+        let lyrics_browse_id = if video_id.trim().is_empty() {
+            None
+        } else {
+            self.get_next_queue(video_id, None)
+                .await
+                .map(|(_, browse_id)| browse_id)
+                .unwrap_or(None)
+        };
 
         fetch_lyrics_for_track(self, lyrics_browse_id, title, artist, duration_seconds).await
     }

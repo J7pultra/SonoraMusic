@@ -162,11 +162,11 @@ pub fn load_config() -> AppConfig {
         cfg.dynamic_island_mode = "on_background".to_string();
         changed = true;
     }
-    if !["youtube", "spotify", "apple"].contains(&cfg.active_provider.as_str()) {
+    if !["youtube", "spotify", "apple", "soundcloud"].contains(&cfg.active_provider.as_str()) {
         cfg.active_provider = "youtube".to_string();
         changed = true;
     }
-    if !["auto", "youtube", "spotify", "apple"].contains(&cfg.theme_preference.as_str()) {
+    if !["auto", "youtube", "spotify", "apple", "soundcloud"].contains(&cfg.theme_preference.as_str()) {
         cfg.theme_preference = "auto".to_string();
         changed = true;
     }

@@ -357,63 +357,82 @@ fn parse_transcodings(v: &Value) -> Vec<SoundCloudTranscoding> {
         .collect()
 }
 
-pub fn select_stream_from_track_json(
-    v: &Value,
-    is_premium: bool,
-) -> Result<(bool, Option<SoundCloudTranscoding>, String), String> {
+pub fn is_track_snipped(v: &Value, transcodings: &[SoundCloudTranscoding], is_premium: bool) -> bool {
+    if is_premium {
+        return false;
+    }
     let policy = v
         .get("policy")
         .and_then(Value::as_str)
         .unwrap_or("ALLOW")
         .to_ascii_uppercase();
     let snipped = v.get("snipped").and_then(Value::as_bool).unwrap_or(false);
-    let is_snip = policy == "SNIP" || snipped;
+    if policy == "SNIP" || snipped {
+        return true;
+    }
+    let dur_ms = v.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    let full_dur_ms = v.get("full_duration").and_then(Value::as_u64).unwrap_or(0);
+    if dur_ms > 0 && dur_ms <= 35_000 && full_dur_ms > 45_000 {
+        return true;
+    }
+    !transcodings.is_empty() && transcodings.iter().all(|t| t.url.contains("/preview"))
+}
 
+pub fn select_stream_from_transcodings(
+    transcodings: &[SoundCloudTranscoding],
+    is_snip: bool,
+    is_premium: bool,
+) -> Result<(bool, Option<SoundCloudTranscoding>, String), String> {
     if is_snip && !is_premium {
         return Ok((true, None, "160K OPUS".to_string()));
     }
 
-    let transcodings = parse_transcodings(v);
-    if transcodings.is_empty() {
-        if is_snip {
+    let playable: Vec<&SoundCloudTranscoding> = if is_premium {
+        transcodings.iter().collect()
+    } else {
+        transcodings.iter().filter(|t| !t.url.contains("/preview")).collect()
+    };
+
+    if playable.is_empty() {
+        if !transcodings.is_empty() || is_snip {
             return Ok((true, None, "160K OPUS".to_string()));
         }
         return Err("No hay streams disponibles para esta pista de SoundCloud".to_string());
     }
 
     if is_premium {
-        if let Some(aac256) = transcodings
+        if let Some(aac256) = playable
             .iter()
             .find(|t| t.preset.contains("aac_256") || t.preset.contains("abr_sq"))
         {
-            return Ok((false, Some(aac256.clone()), "256K AAC".to_string()));
+            return Ok((false, Some((*aac256).clone()), "256K AAC".to_string()));
         }
     }
 
-    if let Some(prog_mp3) = transcodings
+    if let Some(prog_mp3) = playable
         .iter()
         .find(|t| t.protocol == "progressive" && t.mime_type.contains("mpeg"))
     {
-        return Ok((false, Some(prog_mp3.clone()), "128K MP3".to_string()));
+        return Ok((false, Some((*prog_mp3).clone()), "128K MP3".to_string()));
     }
 
-    if let Some(prog_any) = transcodings.iter().find(|t| t.protocol == "progressive") {
+    if let Some(prog_any) = playable.iter().find(|t| t.protocol == "progressive") {
         let badge = if prog_any.mime_type.contains("aac") {
             "256K AAC"
         } else {
             "128K MP3"
         };
-        return Ok((false, Some(prog_any.clone()), badge.to_string()));
+        return Ok((false, Some((*prog_any).clone()), badge.to_string()));
     }
 
-    if let Some(hls_opus) = transcodings
+    if let Some(hls_opus) = playable
         .iter()
         .find(|t| t.protocol == "hls" && t.mime_type.contains("opus"))
     {
-        return Ok((false, Some(hls_opus.clone()), "64K OPUS".to_string()));
+        return Ok((false, Some((*hls_opus).clone()), "64K OPUS".to_string()));
     }
 
-    if let Some(hls_aac) = transcodings
+    if let Some(hls_aac) = playable
         .iter()
         .find(|t| t.protocol == "hls" && t.mime_type.contains("mp4"))
     {
@@ -422,14 +441,20 @@ pub fn select_stream_from_track_json(
         } else {
             "128K AAC"
         };
-        return Ok((false, Some(hls_aac.clone()), badge.to_string()));
+        return Ok((false, Some((*hls_aac).clone()), badge.to_string()));
     }
 
-    if let Some(first) = transcodings.first() {
-        return Ok((false, Some(first.clone()), "128K MP3".to_string()));
-    }
+    let first = playable[0];
+    Ok((false, Some(first.clone()), "128K MP3".to_string()))
+}
 
-    Err("No se encontró un formato compatible en SoundCloud".to_string())
+pub fn select_stream_from_track_json(
+    v: &Value,
+    is_premium: bool,
+) -> Result<(bool, Option<SoundCloudTranscoding>, String), String> {
+    let transcodings = parse_transcodings(v);
+    let is_snip = is_track_snipped(v, &transcodings, is_premium);
+    select_stream_from_transcodings(&transcodings, is_snip, is_premium)
 }
 
 impl SoundCloudProvider {
@@ -1123,7 +1148,11 @@ impl SoundCloudProvider {
         let cached = self.track_cache.read().await.get(track_id).cloned();
 
         let (title, artist, duration_seconds, is_snip, transcodings) = if let Some(c) = cached {
-            let is_snip = (c.policy == "SNIP" || c.snipped) && !is_prem;
+            let is_snip = !is_prem
+                && (c.policy == "SNIP"
+                    || c.snipped
+                    || (!c.transcodings.is_empty()
+                        && c.transcodings.iter().all(|t| t.url.contains("/preview"))));
             let artist = c
                 .track
                 .artists
@@ -1152,79 +1181,21 @@ impl SoundCloudProvider {
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let policy = v
-                .get("policy")
-                .and_then(Value::as_str)
-                .unwrap_or("ALLOW")
-                .to_ascii_uppercase();
-            let snipped = v.get("snipped").and_then(Value::as_bool).unwrap_or(false);
-            let is_snip = (policy == "SNIP" || snipped) && !is_prem;
             let transcodings = parse_transcodings(&v);
+            let is_snip = is_track_snipped(&v, &transcodings, is_prem);
             (track.title, artist, track.duration_seconds, is_snip, transcodings)
         };
 
-        if is_snip {
+        let (snip_fallback, chosen_opt, badge) =
+            select_stream_from_transcodings(&transcodings, is_snip, is_prem)?;
+        if snip_fallback {
             return Ok(SoundCloudStreamInfo::SnipFallback {
                 title,
                 artist,
                 duration_seconds,
             });
         }
-
-        // Build synthetic Value to reuse select_stream_from_track_json logic cleanly
-        let chosen = if is_prem {
-            transcodings
-                .iter()
-                .find(|t| t.preset.contains("aac_256") || t.preset.contains("abr_sq"))
-                .map(|t| (t.clone(), "256K AAC".to_string()))
-        } else {
-            None
-        }
-        .or_else(|| {
-            transcodings
-                .iter()
-                .find(|t| t.protocol == "progressive" && t.mime_type.contains("mpeg"))
-                .map(|t| (t.clone(), "128K MP3".to_string()))
-        })
-        .or_else(|| {
-            transcodings
-                .iter()
-                .find(|t| t.protocol == "progressive")
-                .map(|t| {
-                    let b = if t.mime_type.contains("aac") {
-                        "256K AAC"
-                    } else {
-                        "128K MP3"
-                    };
-                    (t.clone(), b.to_string())
-                })
-        })
-        .or_else(|| {
-            transcodings
-                .iter()
-                .find(|t| t.protocol == "hls" && t.mime_type.contains("opus"))
-                .map(|t| (t.clone(), "64K OPUS".to_string()))
-        })
-        .or_else(|| {
-            transcodings
-                .iter()
-                .find(|t| t.protocol == "hls" && t.mime_type.contains("mp4"))
-                .map(|t| {
-                    let b = if t.preset.contains("256") {
-                        "256K AAC"
-                    } else {
-                        "128K AAC"
-                    };
-                    (t.clone(), b.to_string())
-                })
-        })
-        .or_else(|| {
-            transcodings
-                .first()
-                .map(|t| (t.clone(), "128K MP3".to_string()))
-        });
-
-        let Some((trans, badge)) = chosen else {
+        let Some(trans) = chosen_opt else {
             return Ok(SoundCloudStreamInfo::SnipFallback {
                 title,
                 artist,
@@ -1897,5 +1868,29 @@ mod tests {
         assert!(!is_snip_normal);
         assert_eq!(chosen_normal.unwrap().protocol, "progressive");
         assert_eq!(badge_normal, "128K MP3");
+
+        let preview_only_track = json!({
+            "id": 1003,
+            "title": "Preview Only Track",
+            "policy": "ALLOW",
+            "snipped": false,
+            "duration": 30000,
+            "full_duration": 210000,
+            "media": {
+                "transcodings": [
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/3/preview/hls",
+                        "preset": "mp3_0_1",
+                        "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                    }
+                ]
+            }
+        });
+
+        let (is_snip_dur, chosen_dur, badge_dur) =
+            select_stream_from_track_json(&preview_only_track, false).unwrap();
+        assert!(is_snip_dur);
+        assert!(chosen_dur.is_none());
+        assert_eq!(badge_dur, "160K OPUS");
     }
 }

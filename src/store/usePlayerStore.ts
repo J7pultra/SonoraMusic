@@ -318,8 +318,23 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         if (!applePlayer.isActive()) return;
         void get().next(false);
       },
-      onError: (msg) => {
+      onError: () => {
         if (!applePlayer.isActive()) return;
+        const cur = get().currentTrack();
+        const resumePos = get().position;
+        applePlayer.stop();
+        if (cur) {
+          set({ isDrmPlayback: false, currentQualityBadge: "160K OPUS" });
+          void audioEngine
+            .loadAndPlay(streamKeyForTrack(cur), resumePos, true)
+            .catch(() => {
+              const msg = "No se pudo reproducir esta canción";
+              set({ playbackError: msg, loadingTrackId: null });
+              useUiStore.getState().showToast(msg);
+            });
+          return;
+        }
+        const msg = "No se pudo reproducir esta canción";
         set({ playbackError: msg, loadingTrackId: null });
         useUiStore.getState().showToast(msg);
       },
@@ -350,11 +365,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         set({ isPlaying: playing, loadingTrackId: null });
         const tr = get().currentTrack();
         syncSystemPlayback(tr, playing, audioEngine.getCurrentTime(), get().duration, true);
-        if (
-          playing &&
-          tr &&
-          (trackProvider(tr) === "spotify" || trackProvider(tr) === "soundcloud")
-        ) {
+        if (playing && tr) {
           void api
             .getTrackQualityBadge(tr.id, trackProvider(tr))
             .then((badge) => {
@@ -375,9 +386,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         if (nextIdx === null) return;
         const nextTrack = get().queue[nextIdx];
         if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
-          if (trackProvider(nextTrack) === "youtube") {
-            void api.prefetchTrack(nextTrack.id);
-          }
+          void api.prefetchTrack(nextTrack.id);
           audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
         }
       },
@@ -398,7 +407,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         }
       },
       onMixStateChange: (mixing) => set({ isMixing: mixing }),
-      onError: (msg) => {
+      onError: () => {
+        const msg = "No se pudo reproducir esta canción";
         set({ playbackError: msg, loadingTrackId: null });
         useUiStore.getState().showToast(msg);
       },
@@ -654,9 +664,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           })
           .catch(() => {});
       }
-    } catch (e) {
+    } catch {
       if (get().currentTrack()?.id !== track.id) return;
-      const msg = e instanceof Error ? e.message : "No se pudo reproducir la canción";
+      const msg = "No se pudo reproducir esta canción";
       set({ loadingTrackId: null, playbackError: msg });
       useUiStore.getState().showToast(msg);
     }
@@ -752,8 +762,8 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           } else {
             await audioEngine.loadAndPlay(streamKeyForTrack(cur), get().position, true);
           }
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : "No se pudo reproducir la canción";
+        } catch {
+          const msg = "No se pudo reproducir esta canción";
           set({ loadingTrackId: null, playbackError: msg });
           useUiStore.getState().showToast(msg);
         }

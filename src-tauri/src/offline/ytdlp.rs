@@ -228,6 +228,7 @@ pub async fn download_track_with_ytdlp<F>(
     artist_str: &str,
     safe_id: &str,
     dest_dir: &Path,
+    matched_url_override: Option<String>,
     mut on_progress: F,
     mut cancel_rx: mpsc::Receiver<()>,
     pause_rx: &mut watch::Receiver<bool>,
@@ -244,7 +245,9 @@ where
 
     let mut chosen: Option<YtCandidate> = None;
 
-    let video_url = if track.provider == ProviderKind::SoundCloud
+    let video_url = if let Some(override_url) = matched_url_override.filter(|u| !u.trim().is_empty()) {
+        override_url
+    } else if track.provider == ProviderKind::SoundCloud
         && track.provider_uri.starts_with("https://soundcloud.com/")
         && track.quality_badge.as_deref() != Some("160K OPUS")
     {
@@ -326,6 +329,20 @@ where
         .spawn()
         .map_err(|e| format!("Error ejecutando yt-dlp: {e}"))?;
 
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        tokio::spawn(async move {
+            let mut text = String::new();
+            let mut r = BufReader::new(err_pipe).lines();
+            while let Ok(Some(l)) = r.next_line().await {
+                if text.len() < 1024 {
+                    text.push_str(&l);
+                    text.push('\n');
+                }
+            }
+            text
+        })
+    });
+
     let stdout = child
         .stdout
         .take()
@@ -377,8 +394,20 @@ where
         .await
         .map_err(|e| format!("Error esperando a yt-dlp: {e}"))?;
 
+    let stderr_text = if let Some(h) = stderr_handle {
+        h.await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     if !status.success() {
         cleanup_ytdlp_parts(dest_dir, &part_prefix);
+        if stderr_text.contains("429") || stderr_text.contains("HTTP Error 403") {
+            return Err(format!(
+                "RATE_LIMIT: yt-dlp devolvió error de límite ({})",
+                stderr_text.lines().next().unwrap_or("429/403")
+            ));
+        }
         return Err(format!("yt-dlp terminó con código {:?}", status.code()));
     }
 

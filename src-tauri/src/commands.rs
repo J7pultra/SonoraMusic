@@ -532,11 +532,86 @@ pub async fn get_next_queue(
     video_id: String,
     playlist_id: Option<String>,
 ) -> Result<Vec<Track>, String> {
-    let (tracks, _) = state
-        .innertube
-        .get_next_queue(&video_id, playlist_id)
-        .await?;
-    Ok(tracks)
+    let kind = active_provider_kind(&state).await;
+    match kind {
+        ProviderKind::YouTubeMusic => {
+            if !state.auth.read().await.is_authenticated() {
+                return Ok(Vec::new());
+            }
+            let (tracks, _) = state
+                .innertube
+                .get_next_queue(&video_id, playlist_id)
+                .await
+                .unwrap_or((Vec::new(), None));
+            Ok(tracks)
+        }
+        ProviderKind::Spotify => {
+            let Ok(meta) = state.spotify.get_track_info(&video_id).await else {
+                return Ok(Vec::new());
+            };
+            let artist = meta.artists.first().map(|a| a.name.as_str()).unwrap_or("");
+            let q = if artist.is_empty() {
+                meta.title.clone()
+            } else {
+                artist.to_string()
+            };
+            let tracks = state
+                .spotify
+                .search(&q)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default();
+            Ok(tracks
+                .into_iter()
+                .filter(|t| t.id != video_id)
+                .take(15)
+                .collect())
+        }
+        ProviderKind::AppleMusic => {
+            let Ok(meta) = state.apple.get_track_info(&video_id).await else {
+                return Ok(Vec::new());
+            };
+            let artist = meta.artists.first().map(|a| a.name.as_str()).unwrap_or("");
+            let q = if artist.is_empty() {
+                meta.title.clone()
+            } else {
+                artist.to_string()
+            };
+            let tracks = state
+                .apple
+                .search(&q)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default();
+            Ok(tracks
+                .into_iter()
+                .filter(|t| t.id != video_id)
+                .take(15)
+                .collect())
+        }
+        ProviderKind::SoundCloud => {
+            let Ok(meta) = state.soundcloud.get_track_info(&video_id).await else {
+                return Ok(Vec::new());
+            };
+            let artist = meta.artists.first().map(|a| a.name.as_str()).unwrap_or("");
+            let q = if artist.is_empty() {
+                meta.title.clone()
+            } else {
+                artist.to_string()
+            };
+            let tracks = state
+                .soundcloud
+                .search(&q)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default();
+            Ok(tracks
+                .into_iter()
+                .filter(|t| t.id != video_id)
+                .take(15)
+                .collect())
+        }
+    }
 }
 
 #[tauri::command]
@@ -550,9 +625,15 @@ pub async fn get_lyrics(
     if let Some(offline_lyrics) = state.offline_store.get_offline_lyrics(&video_id).await {
         return Ok(offline_lyrics);
     }
+    let kind = active_provider_kind(&state).await;
+    let lookup_id = if kind == ProviderKind::YouTubeMusic && state.auth.read().await.is_authenticated() {
+        video_id
+    } else {
+        String::new()
+    };
     state
         .innertube
-        .get_lyrics(&video_id, &title, &artist, duration_seconds)
+        .get_lyrics(&lookup_id, &title, &artist, duration_seconds)
         .await
 }
 
@@ -616,6 +697,10 @@ pub async fn get_track_quality_badge(
         None => active_provider_kind(&state).await,
     };
 
+    if let Some(actual_badge) = state.proxy.get_recorded_quality(kind, &video_id).await {
+        return Ok(Some(actual_badge));
+    }
+
     match kind {
         ProviderKind::Spotify => {
             let s = state.spotify.session_state().read().await.clone();
@@ -623,16 +708,16 @@ pub async fn get_track_quality_badge(
                 && s.account.as_ref().is_some_and(|a| a.is_premium)
                 && !state.spotify.is_librespot_in_cooldown()
             {
-                return Ok(Some("320k OGG".to_string()));
+                return Ok(Some("320K OGG".to_string()));
             }
-            return Ok(Some("160k OPUS".to_string()));
+            return Ok(Some("160K OPUS".to_string()));
         }
         ProviderKind::AppleMusic => {
             let s = state.apple.session_state().read().await.clone();
             if s.is_authenticated() && s.account.as_ref().is_some_and(|a| a.is_premium) {
-                return Ok(Some("256k AAC".to_string()));
+                return Ok(Some("256K AAC".to_string()));
             }
-            return Ok(Some("160k OPUS".to_string()));
+            return Ok(Some("160K OPUS".to_string()));
         }
         ProviderKind::SoundCloud => {
             if let Ok(info) = state.soundcloud.resolve_stream_info(&video_id).await {
@@ -653,23 +738,48 @@ pub async fn get_track_quality_badge(
             }
             return Ok(Some("128K MP3".to_string()));
         }
-        ProviderKind::YouTubeMusic => {}
+        ProviderKind::YouTubeMusic => {
+            if state.auth.read().await.is_authenticated() {
+                if let Ok(r) = state.proxy.resolver.resolve(&video_id).await {
+                    return Ok(Some(r.quality_badge.to_ascii_uppercase()));
+                }
+            }
+            return Ok(Some("160K OPUS".to_string()));
+        }
     }
-
-    Ok(state
-        .proxy
-        .resolver
-        .resolve(&video_id)
-        .await
-        .ok()
-        .map(|r| r.quality_badge))
 }
 
 #[tauri::command]
 pub async fn prefetch_track(state: State<'_, AppState>, video_id: String) -> Result<(), String> {
+    let kind = active_provider_kind(&state).await;
     let proxy = state.proxy.clone();
+    let spotify = state.spotify.clone();
+    let apple = state.apple.clone();
+    let soundcloud = state.soundcloud.clone();
     tokio::spawn(async move {
-        prefetch_next_track(proxy, video_id).await;
+        match kind {
+            ProviderKind::YouTubeMusic => prefetch_next_track(proxy, video_id).await,
+            ProviderKind::Spotify => {
+                if !spotify.is_premium_active().await {
+                    if let Ok(meta) = spotify.get_track_info(&video_id).await {
+                        let q = crate::audio::BridgeTrackQuery::from_track(&meta);
+                        let _ = proxy.bridge.match_track(&q).await;
+                    }
+                }
+            }
+            ProviderKind::AppleMusic => {
+                if let Ok(meta) = apple.get_track_info(&video_id).await {
+                    let q = crate::audio::BridgeTrackQuery::from_track(&meta);
+                    let _ = proxy.bridge.match_track(&q).await;
+                }
+            }
+            ProviderKind::SoundCloud => {
+                if let Ok(meta) = soundcloud.get_track_info(&video_id).await {
+                    let q = crate::audio::BridgeTrackQuery::from_track(&meta);
+                    let _ = proxy.bridge.match_track(&q).await;
+                }
+            }
+        }
     });
     Ok(())
 }
@@ -836,6 +946,7 @@ pub async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, S
 #[tauri::command]
 pub async fn clear_audio_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
     state.proxy.cache.clear().await?;
+    state.proxy.bridge.clear_caches().await;
     Ok(state.proxy.cache.stats().await)
 }
 

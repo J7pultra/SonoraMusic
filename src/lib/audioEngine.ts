@@ -26,6 +26,13 @@ interface Deck {
   gain: GainNode | null;
   loadedVideoId: string | null;
   ready: boolean;
+  retriedOnError: boolean;
+}
+
+const FRIENDLY_PLAYBACK_ERROR = "No se pudo reproducir esta canción";
+
+function isBenignAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
 }
 
 interface ActiveMix {
@@ -54,6 +61,7 @@ function createDeck(id: "A" | "B"): Deck {
     gain: null,
     loadedVideoId: null,
     ready: false,
+    retriedOnError: false,
   };
 }
 
@@ -200,10 +208,23 @@ class SonoraAudioEngine {
 
     deck.audio.addEventListener("error", () => {
       if (deck !== this.activeDeck) return;
+      if (!deck.audio.src || deck.audio.src === window.location.href) return;
       deck.ready = false;
-      const err = deck.audio.error;
+      if (!deck.retriedOnError) {
+        deck.retriedOnError = true;
+        const src = deck.audio.src;
+        deck.audio.src = src;
+        deck.audio.load();
+        void deck.audio.play().catch((err) => {
+          if (!isBenignAbortError(err)) {
+            this.callbacks?.onPlayingChange(false);
+            this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR);
+          }
+        });
+        return;
+      }
       this.callbacks?.onPlayingChange(false);
-      this.callbacks?.onError(err ? `Error de reproducción (${err.code})` : "Error de audio");
+      this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR);
     });
   }
 
@@ -406,6 +427,7 @@ class SonoraAudioEngine {
       return;
     }
     this.standbyDeck.ready = false;
+    this.standbyDeck.retriedOnError = false;
     this.standbyDeck.loadedVideoId = videoId;
     this.standbyDeck.audio.src = this.streamUrlFor(videoId);
     this.standbyDeck.audio.load();
@@ -449,9 +471,12 @@ class SonoraAudioEngine {
     const url = this.streamUrlFor(videoId);
     if (deck.audio.src !== url || deck.audio.error !== null) {
       deck.ready = false;
+      deck.retriedOnError = false;
       deck.loadedVideoId = videoId;
       deck.audio.src = url;
       deck.audio.load();
+    } else {
+      deck.retriedOnError = false;
     }
 
     if (startPosition > 0) {
@@ -464,7 +489,23 @@ class SonoraAudioEngine {
     }
 
     if (autoPlay) {
-      await deck.audio.play();
+      try {
+        await deck.audio.play();
+      } catch (err) {
+        if (isBenignAbortError(err)) return;
+        if (!deck.retriedOnError) {
+          deck.retriedOnError = true;
+          deck.audio.src = url;
+          deck.audio.load();
+          try {
+            await deck.audio.play();
+            return;
+          } catch (retryErr) {
+            if (isBenignAbortError(retryErr)) return;
+          }
+        }
+        throw new Error(FRIENDLY_PLAYBACK_ERROR);
+      }
     }
   }
 

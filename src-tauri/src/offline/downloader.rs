@@ -10,10 +10,12 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch, Mutex};
 
+use crate::audio::bridge::{AnonymousAudioBridge, BridgeTrackQuery};
 use crate::audio::proxy::{build_stream_http_clients, send_stream_candidates_with_alr};
 use crate::audio::resolver::StreamResolver;
-use crate::auth::sapisid::{unix_timestamp_secs, WEB_REMIX_USER_AGENT};
+use crate::auth::sapisid::unix_timestamp_secs;
 use crate::innertube::InnerTubeClient;
+use crate::logger::log_internal;
 use crate::models::Track;
 use crate::offline::models::{
     DownloadProgressEvent, DownloadQueueState, OfflineErrorEvent, OfflinePlaylistInput,
@@ -21,7 +23,9 @@ use crate::offline::models::{
 };
 use crate::offline::storage::{sanitize_id, OfflineStore};
 use crate::offline::ytdlp::download_track_with_ytdlp;
+use crate::providers::apple::AppleMusicProvider;
 use crate::providers::soundcloud::{SoundCloudProvider, SoundCloudStreamInfo};
+use crate::providers::spotify::SpotifyProvider;
 use crate::providers::ProviderKind;
 
 #[derive(Debug, Clone)]
@@ -61,7 +65,10 @@ impl OfflineDownloader {
         store: OfflineStore,
         resolver: StreamResolver,
         innertube: InnerTubeClient,
+        spotify: SpotifyProvider,
+        apple: AppleMusicProvider,
         soundcloud: SoundCloudProvider,
+        bridge: AnonymousAudioBridge,
         runtime_handle: tokio::runtime::Handle,
     ) -> Self {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<WorkerSignal>();
@@ -158,7 +165,10 @@ impl OfflineDownloader {
                     &store,
                     &resolver,
                     &innertube,
+                    &spotify,
+                    &apple,
                     &soundcloud,
+                    &bridge,
                     &state,
                     &mut signal_rx,
                     &mut pause_rx,
@@ -465,19 +475,22 @@ async fn process_single_job(
     store: &OfflineStore,
     resolver: &StreamResolver,
     innertube: &InnerTubeClient,
+    spotify: &SpotifyProvider,
+    apple: &AppleMusicProvider,
     soundcloud: &SoundCloudProvider,
+    bridge: &AnonymousAudioBridge,
     state: &Arc<Mutex<InternalQueueState>>,
     signal_rx: &mut mpsc::UnboundedReceiver<WorkerSignal>,
     pause_rx: &mut watch::Receiver<bool>,
     job: &QueueJob,
 ) -> JobOutcome {
-    let track = &job.track;
-    let video_id = &track.id;
+    let mut enriched_track = job.track.clone();
+    let video_id = enriched_track.id.clone();
 
-    if store.has_track(video_id).await {
+    if store.has_track(&video_id).await {
         let _ = store
             .associate_existing_track_with_playlist(
-                video_id,
+                &video_id,
                 job.playlist_id.as_deref(),
                 job.saved_individually,
             )
@@ -485,6 +498,34 @@ async fn process_single_job(
         return JobOutcome::Completed { skipped: true };
     }
 
+    // Enrich missing ISRC / duration silently for Spotify / Apple / SoundCloud before matching
+    if enriched_track.provider != ProviderKind::YouTubeMusic
+        && (enriched_track.isrc.is_none() || enriched_track.duration_seconds.is_none())
+    {
+        let fetched = match enriched_track.provider {
+            ProviderKind::Spotify => spotify.get_track_info(&video_id).await.ok(),
+            ProviderKind::AppleMusic => apple.get_track_info(&video_id).await.ok(),
+            ProviderKind::SoundCloud => soundcloud.get_track_info(&video_id).await.ok(),
+            ProviderKind::YouTubeMusic => None,
+        };
+        if let Some(full) = fetched {
+            if enriched_track.isrc.is_none() {
+                enriched_track.isrc = full.isrc;
+            }
+            if enriched_track.duration_seconds.is_none() {
+                enriched_track.duration_seconds = full.duration_seconds;
+                enriched_track.duration_text = full.duration_text;
+            }
+            if enriched_track.album.is_none() {
+                enriched_track.album = full.album;
+            }
+            if enriched_track.thumbnail_url.trim().is_empty() {
+                enriched_track.thumbnail_url = full.thumbnail_url;
+            }
+        }
+    }
+
+    let track = &enriched_track;
     let artist_str = track
         .artists
         .iter()
@@ -493,21 +534,18 @@ async fn process_single_job(
         .join(", ");
 
     let is_ytm_premium = track.provider == ProviderKind::YouTubeMusic
-        && innertube
-            .auth()
-            .read()
-            .await
-            .account
-            .as_ref()
-            .is_some_and(|a| a.is_premium);
+        && {
+            let auth = innertube.auth().read().await;
+            auth.is_authenticated() && auth.account.as_ref().is_some_and(|a| a.is_premium)
+        };
 
-    // Route 1b: SoundCloud direct progressive MP3/AAC download (fast, no yt-dlp needed)
+    // Route 1b: SoundCloud non-SNIP direct progressive download (SNIP tracks fall through to Bridge + yt-dlp)
     if track.provider == ProviderKind::SoundCloud {
         if let Ok(SoundCloudStreamInfo::DirectProgressive {
             url,
             quality_badge,
             content_type,
-        }) = soundcloud.resolve_stream_info(video_id).await
+        }) = soundcloud.resolve_stream_info(&video_id).await
         {
             if let Ok(resp) = http.get(&url).send().await {
                 if resp.status().is_success() {
@@ -517,7 +555,7 @@ async fn process_single_job(
                         "mp3"
                     };
                     let total_bytes = resp.content_length().unwrap_or(0);
-                    let part_path = store.part_file_path(video_id);
+                    let part_path = store.part_file_path(&video_id);
                     if let Some(parent) = part_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
@@ -528,7 +566,7 @@ async fn process_single_job(
                         let mut failed = false;
                         while let Some(chunk) = stream.next().await {
                             if *pause_rx.borrow()
-                                || state.lock().await.cancelled_ids.contains(video_id)
+                                || state.lock().await.cancelled_ids.contains(&video_id)
                             {
                                 let _ = fs::remove_file(&part_path);
                                 return JobOutcome::Cancelled;
@@ -545,7 +583,7 @@ async fn process_single_job(
                                             app,
                                             state,
                                             make_progress(
-                                                video_id,
+                                                &video_id,
                                                 &track.title,
                                                 &artist_str,
                                                 downloaded,
@@ -563,17 +601,20 @@ async fn process_single_job(
                                 }
                             }
                         }
-                        if !failed && file.flush().await.is_ok() {
+                        if !failed && downloaded > 0 && file.flush().await.is_ok() {
                             drop(file);
-                            let safe_id = sanitize_id(video_id);
+                            let safe_id = sanitize_id(&video_id);
                             let audio_filename = format!("{safe_id}.{ext}");
                             let final_path = store.audio_file_path(&audio_filename);
+                            if final_path.exists() {
+                                let _ = fs::remove_file(&final_path);
+                            }
                             if fs::rename(&part_path, &final_path).is_ok() {
                                 emit_progress(
                                     app,
                                     state,
                                     make_progress(
-                                        video_id,
+                                        &video_id,
                                         &track.title,
                                         &artist_str,
                                         downloaded,
@@ -583,7 +624,7 @@ async fn process_single_job(
                                 )
                                 .await;
                                 let has_cover =
-                                    download_cover(http, store, video_id, &track.thumbnail_url)
+                                    download_cover(http, store, &video_id, None, &track.thumbnail_url)
                                         .await;
                                 let has_lyrics =
                                     download_lyrics(innertube, store, track, &artist_str).await;
@@ -592,11 +633,7 @@ async fn process_single_job(
                                     .as_ref()
                                     .map(|a| a.name.clone())
                                     .unwrap_or_default();
-                                let bitrate_kbps = if quality_badge.contains("256") {
-                                    256
-                                } else {
-                                    128
-                                };
+                                let bitrate_kbps = if quality_badge.contains("256") { 256 } else { 128 };
                                 let offline_track = OfflineTrack {
                                     id: video_id.clone(),
                                     title: track.title.clone(),
@@ -634,353 +671,323 @@ async fn process_single_job(
         }
     }
 
-    // Route 2: Free accounts (YTM Free) or DRM platforms (Spotify / Apple Music) use silent yt-dlp matching
-    if !is_ytm_premium {
-        let safe_id = sanitize_id(video_id);
-        let audio_dir = store.audio_file_path("").parent().unwrap().to_path_buf();
-        emit_progress(
-            app,
-            state,
-            make_progress(video_id, &track.title, &artist_str, 0, 0, "downloading"),
-        )
-        .await;
-
-        let (cancel_tx, cancel_rx) = mpsc::channel::<()>(1);
-        let cancel_handle = {
-            let vid = video_id.clone();
-            let app_c = app.clone();
-            let state_c = Arc::clone(state);
-            let title_c = track.title.clone();
-            let artist_c = artist_str.clone();
-            move |dl_bytes: u64, total_bytes: u64, pct: f64| {
-                let mut ev = make_progress(&vid, &title_c, &artist_c, dl_bytes, total_bytes, "downloading");
-                if pct > 0.0 {
-                    ev.percent = pct.min(100.0);
-                }
-                if let Ok(mut guard) = state_c.try_lock() {
-                    guard.progress.insert(vid.clone(), ev.clone());
-                }
-                let _ = app_c.emit("offline:progress", ev);
-            }
-        };
-
-        // Drain cancel signals concurrently? Poll signal_rx via select inside ytdlp isn't needed if we spawn a lightweight monitor:
-        let cancel_poll_pause = pause_rx.clone();
-        let state_poll = Arc::clone(state);
-        let vid_poll = video_id.clone();
-        let cancel_monitor = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let cancelled = state_poll
-                    .lock()
-                    .await
-                    .cancelled_ids
-                    .contains(&vid_poll);
-                if cancelled || *cancel_poll_pause.borrow() {
-                    let _ = cancel_tx.send(()).await;
-                    break;
-                }
-            }
-        });
-
-        let dl_res = download_track_with_ytdlp(
-            http,
-            track,
-            &artist_str,
-            &safe_id,
-            &audio_dir,
-            cancel_handle,
-            cancel_rx,
-            pause_rx,
-        )
-        .await;
-
-        cancel_monitor.abort();
-
-        let ytdlp_ok = match dl_res {
-            Ok(r) => r,
-            Err(e) if e == "CANCELLED" => return JobOutcome::Cancelled,
-            Err(e) => return JobOutcome::Failed(e),
-        };
-
-        // Also check signal_rx non-blocking to clear stale signals
-        while let Ok(sig) = signal_rx.try_recv() {
-            if matches!(sig, WorkerSignal::Shutdown) {
-                return JobOutcome::Cancelled;
-            }
-        }
-
-        emit_progress(
-            app,
-            state,
-            make_progress(
-                video_id,
-                &track.title,
-                &artist_str,
-                ytdlp_ok.file_size_bytes,
-                ytdlp_ok.file_size_bytes,
-                "completed",
-            ),
-        )
-        .await;
-
-        let has_cover = download_cover(http, store, video_id, &track.thumbnail_url).await;
-        let has_lyrics = download_lyrics(innertube, store, track, &artist_str).await;
-        let album_str = track
-            .album
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_default();
-
-        let offline_track = OfflineTrack {
-            id: video_id.clone(),
-            title: track.title.clone(),
-            artist: artist_str,
-            album: album_str,
-            duration_sec: track.duration_seconds,
-            audio_filename: ytdlp_ok.audio_filename,
-            mime_type: ytdlp_ok.mime_type,
-            file_size_bytes: ytdlp_ok.file_size_bytes,
-            bitrate_kbps: ytdlp_ok.bitrate_kbps,
-            quality_badge: ytdlp_ok.quality_badge,
-            has_cover,
-            has_lyrics,
-            downloaded_at: unix_timestamp_secs(),
-            playlist_ids: Vec::new(),
-            saved_individually: job.saved_individually,
-        };
-
-        if let Err(e) = store
-            .upsert_track(
-                offline_track,
-                job.playlist_id.as_deref(),
-                job.saved_individually,
-            )
-            .await
-        {
-            return JobOutcome::Failed(format!("Error actualizando índice offline: {e}"));
-        }
-
-        return JobOutcome::Completed { skipped: false };
-    }
-
     // Route 1: YouTube Music Premium direct high-quality 256kbps InnerTube download
-    // Resolve stream with up to 2 rate-limit backoff retries (15s -> 45s)
-    let backoffs = [15u64, 45u64];
-    let mut attempt = 0usize;
-
-    let mut stream = loop {
-        match resolver.resolve(video_id).await {
-            Ok(r) => break r,
-            Err(err) => {
-                let is_rate = err.contains("429") || err.contains("403");
-                if is_rate && attempt < backoffs.len() {
-                    let wait_s = backoffs[attempt];
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
-                    continue;
-                }
-                if is_rate {
-                    return JobOutcome::RateLimited(format!(
-                        "Descarga pausada para proteger tu cuenta ({err})"
-                    ));
-                }
-                return JobOutcome::Failed(err);
-            }
-        }
-    };
-
-    // Fetch upstream audio with HTTP/1.1, ALR, mn= CDN failover, and 429/403 backoff
-    let mut resp_opt = None;
-    for retry in 0..=backoffs.len() {
-        let res = send_stream_candidates_with_alr(http, http1, &stream, None).await;
-
-        match res {
-            Ok((r, effective_url)) if r.status().is_success() => {
-                if effective_url != stream.url {
-                    stream.url = effective_url.clone();
-                    resolver.update_cached_url(video_id, effective_url).await;
-                }
-                resp_opt = Some(r);
-                break;
-            }
-            Ok((r, _))
-                if (r.status() == StatusCode::TOO_MANY_REQUESTS
-                    || r.status() == StatusCode::FORBIDDEN)
-                    && retry < backoffs.len() =>
-            {
-                let wait_s = backoffs[retry];
-                let failed_kind = stream.client_kind;
-                tokio::time::sleep(Duration::from_secs(wait_s)).await;
-                if let Ok(fresh) = resolver.resolve_excluding(video_id, &[failed_kind]).await {
-                    stream = fresh;
-                } else if let Ok(fresh) = resolver.resolve(video_id).await {
-                    stream = fresh;
-                }
-            }
-            Ok((r, _))
-                if r.status() == StatusCode::TOO_MANY_REQUESTS
-                    || r.status() == StatusCode::FORBIDDEN =>
-            {
-                return JobOutcome::RateLimited(format!(
-                    "YouTube devolvió HTTP {} — cola pausada para proteger tu cuenta",
-                    r.status()
-                ));
-            }
-            Ok((r, _)) => {
-                return JobOutcome::Failed(format!("Error HTTP {} descargando audio", r.status()));
-            }
-            Err(e) if retry < backoffs.len() => {
-                let failed_kind = stream.client_kind;
-                if let Ok(fresh) = resolver.resolve_excluding(video_id, &[failed_kind]).await {
-                    stream = fresh;
-                } else {
-                    return JobOutcome::Failed(format!("Error de red descargando audio: {e}"));
-                }
-            }
-            Err(e) => {
-                return JobOutcome::Failed(format!("Error de red descargando audio: {e}"));
-            }
-        }
-    }
-
-    let resp = match resp_opt {
-        Some(r) => r,
-        None => return JobOutcome::Failed("No se pudo iniciar la descarga".to_string()),
-    };
-
-    let content_type = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| stream.mime_type.clone());
-
-    let total_bytes = resp
-        .content_length()
-        .or(stream.content_length)
-        .unwrap_or(0);
-
-    let ext = extension_for_mime(&content_type);
-    let final_filename = format!("{}.{}", sanitize_id(video_id), ext);
-    let final_path = store.audio_file_path(&final_filename);
-    let part_path = store.part_file_path(video_id);
-
-    let mut file = match File::create(&part_path).await {
-        Ok(f) => f,
-        Err(e) => return JobOutcome::Failed(format!("No se pudo crear archivo .part: {e}")),
-    };
-
-    let mut byte_stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_millis(200);
-
-    emit_progress(
-        app,
-        state,
-        make_progress(video_id, &track.title, &artist_str, downloaded, total_bytes, "downloading"),
-    )
-    .await;
-
-    loop {
-        while *pause_rx.borrow() {
-            emit_progress(
-                app,
-                state,
-                make_progress(video_id, &track.title, &artist_str, downloaded, total_bytes, "paused"),
-            )
-            .await;
-            if pause_rx.changed().await.is_err() {
-                drop(file);
-                return JobOutcome::Cancelled;
-            }
-        }
-
-        // Check cancellation flag before reading next chunk
-        {
-            let guard = state.lock().await;
-            if guard.cancelled_ids.contains(video_id) {
-                drop(file);
-                return JobOutcome::Cancelled;
-            }
-        }
-
-        tokio::select! {
-            sig = signal_rx.recv() => {
-                match sig {
-                    Some(WorkerSignal::CancelTrack(vid)) if vid == *video_id => {
-                        drop(file);
-                        return JobOutcome::Cancelled;
+    if is_ytm_premium {
+        let backoffs = [15u64, 45u64];
+        let mut attempt = 0usize;
+        let resolved_opt = loop {
+            match resolver.resolve(&video_id).await {
+                Ok(r) => break Ok(r),
+                Err(err) => {
+                    let is_rate = err.contains("429") || err.contains("403");
+                    if is_rate && attempt < backoffs.len() {
+                        let wait_s = backoffs[attempt];
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                        continue;
                     }
-                    Some(WorkerSignal::ClearQueue) | Some(WorkerSignal::Shutdown) | None => {
-                        drop(file);
-                        return JobOutcome::Cancelled;
+                    if is_rate {
+                        return JobOutcome::RateLimited(format!(
+                            "Descarga pausada para proteger tu cuenta ({err})"
+                        ));
                     }
-                    _ => {}
+                    break Err(err);
                 }
             }
-            maybe_chunk = byte_stream.next() => {
-                match maybe_chunk {
-                    Some(Ok(chunk)) => {
-                        if let Err(e) = file.write_all(&chunk).await {
-                            drop(file);
-                            return JobOutcome::Failed(format!("Error escribiendo archivo: {e}"));
+        };
+
+        if let Ok(mut stream) = resolved_opt {
+            let mut resp_opt = None;
+            for retry in 0..=backoffs.len() {
+                let res = send_stream_candidates_with_alr(http, http1, &stream, None).await;
+                match res {
+                    Ok((r, effective_url)) if r.status().is_success() => {
+                        if effective_url != stream.url {
+                            stream.url = effective_url.clone();
+                            resolver.update_cached_url(&video_id, effective_url).await;
                         }
-                        downloaded = downloaded.saturating_add(chunk.len() as u64);
-                        if last_emit.elapsed() >= Duration::from_millis(150) {
-                            last_emit = Instant::now();
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Ok((r, _))
+                        if (r.status() == StatusCode::TOO_MANY_REQUESTS
+                            || r.status() == StatusCode::FORBIDDEN)
+                            && retry < backoffs.len() =>
+                    {
+                        let wait_s = backoffs[retry];
+                        let failed_kind = stream.client_kind;
+                        tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                        if let Ok(fresh) = resolver.resolve_excluding(&video_id, &[failed_kind]).await {
+                            stream = fresh;
+                        } else if let Ok(fresh) = resolver.resolve(&video_id).await {
+                            stream = fresh;
+                        }
+                    }
+                    Ok((r, _))
+                        if r.status() == StatusCode::TOO_MANY_REQUESTS
+                            || r.status() == StatusCode::FORBIDDEN =>
+                    {
+                        return JobOutcome::RateLimited(format!(
+                            "YouTube devolvió HTTP {} — cola pausada para proteger tu cuenta",
+                            r.status()
+                        ));
+                    }
+                    Ok(_) => break,
+                    Err(_) if retry < backoffs.len() => {
+                        let failed_kind = stream.client_kind;
+                        if let Ok(fresh) = resolver.resolve_excluding(&video_id, &[failed_kind]).await {
+                            stream = fresh;
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if let Some(resp) = resp_opt {
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| stream.mime_type.clone());
+                let total_bytes = resp.content_length().or(stream.content_length).unwrap_or(0);
+                let ext = extension_for_mime(&content_type);
+                let final_filename = format!("{}.{}", sanitize_id(&video_id), ext);
+                let final_path = store.audio_file_path(&final_filename);
+                let part_path = store.part_file_path(&video_id);
+
+                if let Ok(mut file) = File::create(&part_path).await {
+                    let mut byte_stream = resp.bytes_stream();
+                    let mut downloaded: u64 = 0;
+                    let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+                    emit_progress(
+                        app,
+                        state,
+                        make_progress(&video_id, &track.title, &artist_str, downloaded, total_bytes, "downloading"),
+                    )
+                    .await;
+
+                    let mut aborted: Option<JobOutcome> = None;
+                    loop {
+                        while *pause_rx.borrow() {
                             emit_progress(
                                 app,
                                 state,
-                                make_progress(video_id, &track.title, &artist_str, downloaded, total_bytes, "downloading"),
-                            ).await;
+                                make_progress(&video_id, &track.title, &artist_str, downloaded, total_bytes, "paused"),
+                            )
+                            .await;
+                            if pause_rx.changed().await.is_err() {
+                                aborted = Some(JobOutcome::Cancelled);
+                                break;
+                            }
+                        }
+                        if aborted.is_some() {
+                            break;
+                        }
+                        if state.lock().await.cancelled_ids.contains(&video_id) {
+                            aborted = Some(JobOutcome::Cancelled);
+                            break;
+                        }
+
+                        tokio::select! {
+                            sig = signal_rx.recv() => {
+                                match sig {
+                                    Some(WorkerSignal::CancelTrack(vid)) if vid == video_id => {
+                                        aborted = Some(JobOutcome::Cancelled);
+                                        break;
+                                    }
+                                    Some(WorkerSignal::ClearQueue) | Some(WorkerSignal::Shutdown) | None => {
+                                        aborted = Some(JobOutcome::Cancelled);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            maybe_chunk = byte_stream.next() => {
+                                match maybe_chunk {
+                                    Some(Ok(chunk)) => {
+                                        if file.write_all(&chunk).await.is_err() {
+                                            aborted = Some(JobOutcome::Failed("Error escribiendo archivo".to_string()));
+                                            break;
+                                        }
+                                        downloaded = downloaded.saturating_add(chunk.len() as u64);
+                                        if last_emit.elapsed() >= Duration::from_millis(150) {
+                                            last_emit = Instant::now();
+                                            emit_progress(
+                                                app,
+                                                state,
+                                                make_progress(&video_id, &track.title, &artist_str, downloaded, total_bytes, "downloading"),
+                                            ).await;
+                                        }
+                                    }
+                                    Some(Err(_)) => {
+                                        aborted = Some(JobOutcome::Failed("Stream interrumpido".to_string()));
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
                         }
                     }
-                    Some(Err(e)) => {
+
+                    if let Some(JobOutcome::Cancelled) = aborted {
                         drop(file);
-                        return JobOutcome::Failed(format!("Stream interrumpido: {e}"));
+                        let _ = fs::remove_file(&part_path);
+                        return JobOutcome::Cancelled;
                     }
-                    None => break,
+                    if aborted.is_none()
+                        && downloaded > 0
+                        && (total_bytes == 0 || downloaded >= total_bytes)
+                        && file.sync_all().await.is_ok()
+                    {
+                        drop(file);
+                        if final_path.exists() {
+                            let _ = fs::remove_file(&final_path);
+                        }
+                        if fs::rename(&part_path, &final_path).is_ok() {
+                            emit_progress(
+                                app,
+                                state,
+                                make_progress(&video_id, &track.title, &artist_str, downloaded, downloaded, "completed"),
+                            )
+                            .await;
+                            let has_cover = download_cover(http, store, &video_id, Some(&video_id), &track.thumbnail_url).await;
+                            let has_lyrics = download_lyrics(innertube, store, track, &artist_str).await;
+                            let album_str = track.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+                            let offline_track = OfflineTrack {
+                                id: video_id.clone(),
+                                title: track.title.clone(),
+                                artist: artist_str.clone(),
+                                album: album_str,
+                                duration_sec: track.duration_seconds,
+                                audio_filename: final_filename,
+                                mime_type: content_type,
+                                file_size_bytes: downloaded,
+                                bitrate_kbps: stream.bitrate / 1000,
+                                quality_badge: stream.quality_badge,
+                                has_cover,
+                                has_lyrics,
+                                downloaded_at: unix_timestamp_secs(),
+                                playlist_ids: Vec::new(),
+                                saved_individually: job.saved_individually,
+                            };
+                            if let Err(e) = store.upsert_track(offline_track, job.playlist_id.as_deref(), job.saved_individually).await {
+                                return JobOutcome::Failed(format!("Error actualizando índice offline: {e}"));
+                            }
+                            return JobOutcome::Completed { skipped: false };
+                        }
+                    } else {
+                        drop(file);
+                    }
+                    let _ = fs::remove_file(&part_path);
                 }
             }
         }
+        log_internal("offline", &format!("YTM direct stream failed for {video_id}, falling back silently to AnonymousAudioBridge"));
     }
 
-    if total_bytes > 0 && downloaded < total_bytes {
-        drop(file);
-        return JobOutcome::Failed("Descarga incompleta".to_string());
-    }
-    if downloaded == 0 {
-        drop(file);
-        return JobOutcome::Failed("Archivo vacío".to_string());
-    }
+    // Route 2 ("Placebo" Offline): AnonymousAudioBridge match + yt-dlp.exe for Spotify, Apple Music, YTM Free, SC SNIP, or YTM Premium fallback
+    let matched_yt_id = bridge.match_track(&BridgeTrackQuery::from_track(track)).await.ok();
+    let matched_yt_url = matched_yt_id
+        .as_deref()
+        .map(|id| format!("https://music.youtube.com/watch?v={id}"));
 
-    if let Err(e) = file.sync_all().await {
-        drop(file);
-        return JobOutcome::Failed(format!("Error al sincronizar en disco: {e}"));
-    }
-    drop(file);
+    let safe_id = sanitize_id(&video_id);
+    let audio_dir = store.audio_file_path("").parent().unwrap().to_path_buf();
+    emit_progress(
+        app,
+        state,
+        make_progress(&video_id, &track.title, &artist_str, 0, 0, "downloading"),
+    )
+    .await;
 
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    if let Err(e) = fs::rename(&part_path, &final_path) {
-        return JobOutcome::Failed(format!("Error moviendo archivo descargado: {e}"));
+    let (cancel_tx, cancel_rx) = mpsc::channel::<()>(1);
+    let cancel_handle = {
+        let vid = video_id.clone();
+        let app_c = app.clone();
+        let state_c = Arc::clone(state);
+        let title_c = track.title.clone();
+        let artist_c = artist_str.clone();
+        move |dl_bytes: u64, total_bytes: u64, pct: f64| {
+            let mut ev = make_progress(&vid, &title_c, &artist_c, dl_bytes, total_bytes, "downloading");
+            if pct > 0.0 {
+                ev.percent = pct.min(100.0);
+            }
+            if let Ok(mut guard) = state_c.try_lock() {
+                guard.progress.insert(vid.clone(), ev.clone());
+            }
+            let _ = app_c.emit("offline:progress", ev);
+        }
+    };
+
+    let cancel_poll_pause = pause_rx.clone();
+    let state_poll = Arc::clone(state);
+    let vid_poll = video_id.clone();
+    let cancel_monitor = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let cancelled = state_poll.lock().await.cancelled_ids.contains(&vid_poll);
+            if cancelled || *cancel_poll_pause.borrow() {
+                let _ = cancel_tx.send(()).await;
+                break;
+            }
+        }
+    });
+
+    let dl_res = download_track_with_ytdlp(
+        http,
+        track,
+        &artist_str,
+        &safe_id,
+        &audio_dir,
+        matched_yt_url,
+        cancel_handle,
+        cancel_rx,
+        pause_rx,
+    )
+    .await;
+
+    cancel_monitor.abort();
+
+    let ytdlp_ok = match dl_res {
+        Ok(r) => r,
+        Err(e) if e == "CANCELLED" => return JobOutcome::Cancelled,
+        Err(e) if e.starts_with("RATE_LIMIT:") => {
+            return JobOutcome::RateLimited(
+                "Descarga pausada temporalmente para evitar límites de red".to_string(),
+            );
+        }
+        Err(e) => return JobOutcome::Failed(e),
+    };
+
+    while let Ok(sig) = signal_rx.try_recv() {
+        if matches!(sig, WorkerSignal::Shutdown) {
+            return JobOutcome::Cancelled;
+        }
     }
 
     emit_progress(
         app,
         state,
-        make_progress(video_id, &track.title, &artist_str, downloaded, downloaded, "completed"),
+        make_progress(
+            &video_id,
+            &track.title,
+            &artist_str,
+            ytdlp_ok.file_size_bytes,
+            ytdlp_ok.file_size_bytes,
+            "completed",
+        ),
     )
     .await;
 
-    // Quietly fetch high-res cover with hqdefault.jpg fallback
-    let has_cover = download_cover(http, store, video_id, &track.thumbnail_url).await;
-
-    // Quietly fetch & save lyrics for offline playback
+    let yt_fallback_id = matched_yt_id
+        .as_deref()
+        .or_else(|| if track.provider == ProviderKind::YouTubeMusic { Some(video_id.as_str()) } else { None });
+    let has_cover = download_cover(http, store, &video_id, yt_fallback_id, &track.thumbnail_url).await;
     let has_lyrics = download_lyrics(innertube, store, track, &artist_str).await;
-
     let album_str = track
         .album
         .as_ref()
@@ -993,11 +1000,11 @@ async fn process_single_job(
         artist: artist_str,
         album: album_str,
         duration_sec: track.duration_seconds,
-        audio_filename: final_filename,
-        mime_type: content_type,
-        file_size_bytes: downloaded,
-        bitrate_kbps: stream.bitrate / 1000,
-        quality_badge: stream.quality_badge,
+        audio_filename: ytdlp_ok.audio_filename,
+        mime_type: ytdlp_ok.mime_type,
+        file_size_bytes: ytdlp_ok.file_size_bytes,
+        bitrate_kbps: ytdlp_ok.bitrate_kbps,
+        quality_badge: ytdlp_ok.quality_badge,
         has_cover,
         has_lyrics,
         downloaded_at: unix_timestamp_secs(),
@@ -1061,10 +1068,11 @@ async fn emit_progress(
 async fn download_cover(
     http: &Client,
     store: &OfflineStore,
-    video_id: &str,
+    track_id: &str,
+    yt_fallback_id: Option<&str>,
     primary_url: &str,
 ) -> bool {
-    let dest = store.cover_file_path(video_id);
+    let dest = store.cover_file_path(track_id);
     if dest.exists() {
         return true;
     }
@@ -1078,12 +1086,14 @@ async fn download_cover(
             urls.push(trimmed.to_string());
         }
     }
-    urls.push(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    if let Some(yt_id) = yt_fallback_id.filter(|s| !s.trim().is_empty()) {
+        urls.push(format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"));
+    }
 
     for url in urls {
         if let Ok(resp) = http
             .get(&url)
-            .header(header::USER_AGENT, WEB_REMIX_USER_AGENT)
+            .header(header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
             .send()
             .await
         {

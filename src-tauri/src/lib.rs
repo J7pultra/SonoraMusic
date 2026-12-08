@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod discord_rpc;
 pub mod innertube;
+pub mod logger;
 pub mod models;
 pub mod offline;
 pub mod providers;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tokio::sync::RwLock;
 
-use crate::audio::{start_audio_proxy, AudioCache, StreamResolver};
+use crate::audio::{start_audio_proxy, AnonymousAudioBridge, AudioCache, StreamResolver};
 use crate::auth::load_session;
 use crate::commands::AppState;
 use crate::config::load_config;
@@ -115,6 +116,7 @@ pub fn run() {
 
     let resolver = StreamResolver::new(innertube.clone(), Arc::clone(&shared_config));
     let cache = AudioCache::new(Arc::clone(&shared_config));
+    let bridge = AnonymousAudioBridge::new(cache.clone());
     let offline_store = OfflineStore::new().expect("Failed initializing offline storage");
     let taste_engine = TasteEngine::load_default();
     let taste_discovery = TasteDiscovery::new(taste_engine.clone());
@@ -130,6 +132,7 @@ pub fn run() {
             apple_provider.clone(),
             soundcloud_provider.clone(),
             innertube.clone(),
+            bridge.clone(),
         ))
         .expect("Failed starting local audio proxy");
 
@@ -172,7 +175,10 @@ pub fn run() {
                     offline_store.clone(),
                     resolver.clone(),
                     innertube.clone(),
+                    spotify_provider.clone(),
+                    apple_provider.clone(),
                     soundcloud_provider.clone(),
+                    bridge.clone(),
                     rt_handle.clone(),
                 );
 

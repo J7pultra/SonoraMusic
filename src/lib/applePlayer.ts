@@ -115,7 +115,13 @@ class AppleMusicPlayer {
 
   private async ensureInstance(): Promise<MusicKitInstance | null> {
     const tokens = await api.getAppleTokens().catch(() => null);
+    this.cachedTokens = tokens;
     if (!tokens || !tokens.isPremium || !tokens.developerToken || !tokens.mediaUserToken) {
+      return null;
+    }
+
+    const emeSupported = await this.hasWidevineSupport();
+    if (!emeSupported) {
       return null;
     }
 
@@ -138,10 +144,26 @@ class AppleMusicPlayer {
       this.bindInstanceEvents(this.instance);
     }
 
-    this.cachedTokens = tokens;
     this.instance.musicUserToken = tokens.mediaUserToken;
     this.instance.volume = this.muted ? 0 : this.volume;
     return this.instance;
+  }
+
+  private async hasWidevineSupport(): Promise<boolean> {
+    if (typeof navigator === "undefined" || !navigator.requestMediaKeySystemAccess) {
+      return false;
+    }
+    try {
+      await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [
+        {
+          initDataTypes: ["cenc"],
+          audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }],
+        },
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private bindInstanceEvents(inst: MusicKitInstance) {
@@ -193,7 +215,7 @@ class AppleMusicPlayer {
   /**
    * Attempts native 256k AAC playback via MusicKit JS (DRM).
    * Returns `true` if MusicKit took over playback, or `false` if unavailable
-   * (e.g. Free account / Widevine unavailable), so caller can seamlessly fall back.
+   * (e.g. Free account / Widevine unavailable / 30s preview), so caller can seamlessly fall back.
    */
   public async playTrack(
     trackId: string,
@@ -216,6 +238,13 @@ class AppleMusicPlayer {
         await inst.setQueue({ librarySong: trackId, startPlaying: false });
       } else {
         await inst.setQueue({ song: trackId, startPlaying: false });
+      }
+
+      // Detect Free/unsubscribed 30-second preview returned instead of full DRM track
+      const loadedDuration = inst.currentPlaybackDuration;
+      if (Number.isFinite(loadedDuration) && loadedDuration > 0 && loadedDuration <= 31.5) {
+        this.stop();
+        return false;
       }
 
       if (startPosition > 0) {
