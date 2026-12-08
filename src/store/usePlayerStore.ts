@@ -655,6 +655,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           .catch(() => {});
       }
     } catch (e) {
+      if (get().currentTrack()?.id !== track.id) return;
       const msg = e instanceof Error ? e.message : "No se pudo reproducir la canción";
       set({ loadingTrackId: null, playbackError: msg });
       useUiStore.getState().showToast(msg);
@@ -745,10 +746,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       try {
         await audioEngine.play();
       } catch {
-        if (shouldUseAppleDrm(cur)) {
-          await get().playTrack(cur, get().queue, get().currentIndex ?? 0);
-        } else {
-          await audioEngine.loadAndPlay(streamKeyForTrack(cur), get().position, true);
+        try {
+          if (shouldUseAppleDrm(cur)) {
+            await get().playTrack(cur, get().queue, get().currentIndex ?? 0);
+          } else {
+            await audioEngine.loadAndPlay(streamKeyForTrack(cur), get().position, true);
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : "No se pudo reproducir la canción";
+          set({ loadingTrackId: null, playbackError: msg });
+          useUiStore.getState().showToast(msg);
         }
       }
     }

@@ -16,6 +16,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { TrackCover } from "../components/TrackCover";
+import { extractAccentColor } from "../lib/colorExtractor";
 import { api, events } from "../lib/tauri";
 import { applyDomTheme } from "../store/useThemeStore";
 import { formatTime, type IslandSyncState } from "../types/music";
@@ -40,12 +41,14 @@ export function DynamicIslandView() {
   const [visible, setVisible] = useState(true);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [volumeDrag, setVolumeDrag] = useState<number | null>(null);
+  const [ambientColor, setAmbientColor] = useState<string>("var(--accent)");
 
   const prevTrackIdRef = useRef<string | null>(null);
   const prevMixingRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const progressRef = useRef<HTMLDivElement | null>(null);
   const volumeRef = useRef<HTMLDivElement | null>(null);
+  const accentCacheRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     document.documentElement.classList.add("island-root");
@@ -125,11 +128,39 @@ export function DynamicIslandView() {
 
   const isExpanded = hovered || pinned;
   const track = sync.track;
+  const trackId = track?.id ?? null;
+  const trackThumb = track?.thumbnailUrl ?? "";
+
+  useEffect(() => {
+    if (!trackId || !trackThumb) {
+      setAmbientColor("var(--accent)");
+      return;
+    }
+    const cached = accentCacheRef.current.get(trackId);
+    if (cached) {
+      setAmbientColor(cached);
+      return;
+    }
+    let cancelled = false;
+    void extractAccentColor(trackThumb).then((color) => {
+      if (accentCacheRef.current.size > 40) {
+        accentCacheRef.current.clear();
+      }
+      accentCacheRef.current.set(trackId, color);
+      if (!cancelled) {
+        setAmbientColor(color);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [trackId, trackThumb]);
+
   const effectiveDuration = sync.duration > 0 ? sync.duration : track?.durationSeconds ?? 0;
   const displayedTime = scrubTime !== null ? scrubTime : sync.currentTime;
-  const progressPct =
+  const progressRatio =
     effectiveDuration > 0
-      ? Math.max(0, Math.min(100, (displayedTime / effectiveDuration) * 100))
+      ? Math.max(0, Math.min(1, displayedTime / effectiveDuration))
       : 0;
   const displayedVolume = volumeDrag !== null ? volumeDrag : sync.muted ? 0 : sync.volume;
   const artistText = track?.artists.map((a) => a.name).join(", ") ?? "";
@@ -149,101 +180,129 @@ export function DynamicIslandView() {
     return Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
   };
 
+  const shellWidth = isExpanded ? 710 : isToast ? 330 : 220;
+  const shellHeight = isExpanded ? 76 : isToast ? 40 : 38;
+  const shellRadius = isExpanded ? 24 : 20;
+
   return (
     <div className="w-[760px] h-[120px] flex items-start justify-center bg-transparent select-none overflow-hidden">
       <AnimatePresence mode="wait">
         {visible && (
           <motion.div
             key="island-shell"
-            initial={{ y: -36, scale: 0.9, opacity: 0 }}
+            initial={{ y: -28, scale: 0.92, opacity: 0 }}
             animate={{ y: 0, scale: 1, opacity: 1 }}
             exit={{
-              y: -36,
-              scale: 0.9,
+              y: -28,
+              scale: 0.92,
               opacity: 0,
-              transition: { duration: 0.18, ease: [0.4, 0, 1, 1] },
+              transition: { duration: 0.16, ease: [0.4, 0, 1, 1] },
             }}
-            transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            style={{ willChange: "transform, opacity" }}
             className="flex justify-center"
           >
             <div
-              style={{ transition: "all 420ms cubic-bezier(0.22, 1, 0.36, 1)" }}
-              className={`relative overflow-hidden bg-[rgba(10,10,14,0.92)] backdrop-blur-xl border border-white/[0.12] shadow-[0_14px_36px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center ${
-                isExpanded
-                  ? "w-[710px] h-[76px] rounded-[24px] px-4"
-                  : isToast
-                  ? "w-[330px] h-[40px] rounded-full px-3"
-                  : "w-[220px] h-[38px] rounded-full px-2.5"
-              }`}
+              style={{
+                width: `${shellWidth}px`,
+                height: `${shellHeight}px`,
+                borderRadius: `${shellRadius}px`,
+                transition:
+                  "width 260ms cubic-bezier(0.22, 1, 0.36, 1), height 260ms cubic-bezier(0.22, 1, 0.36, 1), border-radius 260ms cubic-bezier(0.22, 1, 0.36, 1)",
+                contain: "layout style paint",
+              }}
+              className="relative overflow-hidden bg-[#0c0c11]/95 border border-white/[0.13] shadow-[0_8px_20px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.08)] flex items-center justify-center"
             >
-        {/* Ambient album color glow */}
-        {track && (
-          <img
-            src={track.thumbnailUrl}
-            alt=""
-            aria-hidden="true"
-            className="absolute inset-0 w-full h-full object-cover opacity-[0.22] blur-2xl scale-150 pointer-events-none"
-          />
-        )}
+              {/* Pure CSS radial ambient glow (zero live blur-2xl / backdrop-filter readback) */}
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 pointer-events-none transition-opacity duration-300"
+                style={{
+                  opacity: track ? 0.28 : 0.12,
+                  background: `radial-gradient(ellipse 65% 110% at 22% 50%, ${ambientColor}, transparent 72%)`,
+                }}
+              />
 
-        {!isExpanded ? (
-          /* COMPACT & TOAST VIEW */
-          <div className="relative z-10 w-full flex items-center justify-between gap-2.5 min-w-0">
-            <div className="relative w-6 h-6 rounded-full overflow-hidden shrink-0 bg-white/[0.08] ring-1 ring-white/15">
-              {track ? (
-                <TrackCover
-                  src={track.thumbnailUrl}
-                  videoId={track.id}
-                  alt={track.title}
-                  className={`w-full h-full object-cover ${
-                    sync.isPlaying ? "animate-[spin_14s_linear_infinite]" : ""
-                  }`}
-                  iconClassName="w-3 h-3"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center">
-                  <Music2 className="w-3 h-3 text-zinc-400" />
+              {/* COMPACT & TOAST VIEW (fixed inner width prevents reflow while shell morphs) */}
+              <div
+                style={{
+                  transition: "opacity 140ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  width: isToast ? "306px" : "200px",
+                }}
+                className={`absolute inset-y-0 left-1/2 -translate-x-1/2 z-10 flex items-center justify-between gap-2.5 ${
+                  isExpanded
+                    ? "opacity-0 scale-95 pointer-events-none"
+                    : "opacity-100 scale-100 pointer-events-auto"
+                }`}
+              >
+                <div className="relative w-6 h-6 rounded-full overflow-hidden shrink-0 bg-white/[0.08] ring-1 ring-white/15">
+                  {track ? (
+                    <TrackCover
+                      src={track.thumbnailUrl}
+                      videoId={track.id}
+                      alt={track.title}
+                      className={`w-full h-full object-cover will-change-transform ${
+                        !isExpanded && visible && sync.isPlaying
+                          ? "animate-[spin_14s_linear_infinite]"
+                          : ""
+                      }`}
+                      iconClassName="w-3 h-3"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center">
+                      <Music2 className="w-3 h-3 text-zinc-400" />
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
 
-            <div className="min-w-0 flex-1 flex items-center gap-1.5">
-              {isToast && track ? (
-                <div className="min-w-0 flex items-center gap-1.5 text-xs leading-none">
-                  <span className="font-semibold text-white truncate max-w-[140px]">
-                    {track.title}
-                  </span>
-                  {artistText && (
-                    <span className="text-zinc-400 truncate max-w-[110px]">
-                      • {artistText}
+                <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                  {isToast && track ? (
+                    <div className="min-w-0 flex items-center gap-1.5 text-xs leading-none">
+                      <span className="font-semibold text-white truncate max-w-[140px]">
+                        {track.title}
+                      </span>
+                      {artistText && (
+                        <span className="text-zinc-400 truncate max-w-[110px]">
+                          • {artistText}
+                        </span>
+                      )}
+                    </div>
+                  ) : sync.isMixing ? (
+                    <span className="text-[11px] font-semibold text-emerald-300 truncate">
+                      Mix DJ • {track?.title ?? "Mezclando"}
+                    </span>
+                  ) : (
+                    <span className="text-xs font-medium text-zinc-100 truncate">
+                      {track ? track.title : "Sonora"}
                     </span>
                   )}
                 </div>
-              ) : sync.isMixing ? (
-                <span className="text-[11px] font-semibold text-emerald-300 truncate">
-                  Mix DJ • {track?.title ?? "Mezclando"}
-                </span>
-              ) : (
-                <span className="text-xs font-medium text-zinc-100 truncate">
-                  {track ? track.title : "Sonora"}
-                </span>
-              )}
-            </div>
 
-            {sync.isPlaying ? (
-              <div className="flex items-end gap-[2.5px] h-3.5 shrink-0 pr-0.5" aria-hidden="true">
-                <span className="w-[2.5px] h-full rounded-full bg-[var(--accent-text)] origin-bottom animate-eq-1" />
-                <span className="w-[2.5px] h-full rounded-full bg-[var(--accent)] origin-bottom animate-eq-2" />
-                <span className="w-[2.5px] h-full rounded-full bg-[var(--accent-text)] origin-bottom animate-eq-3" />
-                <span className="w-[2.5px] h-full rounded-full bg-[var(--accent)] origin-bottom animate-eq-4" />
+                {sync.isPlaying && !isExpanded && visible ? (
+                  <div className="flex items-end gap-[2.5px] h-3.5 shrink-0 pr-0.5" aria-hidden="true">
+                    <span className="w-[2.5px] h-full rounded-full bg-[var(--accent-text)] origin-bottom animate-eq-1 will-change-transform" />
+                    <span className="w-[2.5px] h-full rounded-full bg-[var(--accent)] origin-bottom animate-eq-2 will-change-transform" />
+                    <span className="w-[2.5px] h-full rounded-full bg-[var(--accent-text)] origin-bottom animate-eq-3 will-change-transform" />
+                    <span className="w-[2.5px] h-full rounded-full bg-[var(--accent)] origin-bottom animate-eq-4 will-change-transform" />
+                  </div>
+                ) : (
+                  <Pause className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                )}
               </div>
-            ) : (
-              <Pause className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-            )}
-          </div>
-        ) : (
-          /* EXPANDED FLOATING BAR VIEW */
-          <div className="relative z-10 w-full flex items-center gap-3.5 min-w-0">
+
+              {/* EXPANDED FLOATING BAR VIEW (fixed 678px layout prevents 60fps flex reflow during width morph) */}
+              <div
+                style={{
+                  transition: isExpanded
+                    ? "opacity 200ms ease 45ms, transform 240ms cubic-bezier(0.22, 1, 0.36, 1)"
+                    : "opacity 120ms ease, transform 180ms ease",
+                }}
+                className={`w-[678px] shrink-0 relative z-10 flex items-center gap-3.5 ${
+                  isExpanded
+                    ? "opacity-100 scale-100 pointer-events-auto"
+                    : "opacity-0 scale-[0.96] pointer-events-none"
+                }`}
+              >
             {/* Left: Media Controls */}
             <div className="flex items-center gap-1 shrink-0">
               <button
@@ -354,8 +413,10 @@ export function DynamicIslandView() {
                   >
                     <div className="w-full h-1 rounded-full bg-white/[0.15] overflow-hidden">
                       <div
-                        className="h-full bg-white group-hover:bg-[var(--accent-text)] rounded-full transition-colors"
-                        style={{ width: `${progressPct}%` }}
+                        className={`w-full h-full bg-white group-hover:bg-[var(--accent-text)] rounded-full origin-left will-change-transform ${
+                          scrubTime === null ? "transition-transform duration-200 linear" : ""
+                        }`}
+                        style={{ transform: `scaleX(${progressRatio})` }}
                       />
                     </div>
                   </div>
@@ -419,8 +480,8 @@ export function DynamicIslandView() {
                 >
                   <div className="w-full h-1 rounded-full bg-white/[0.18] overflow-hidden">
                     <div
-                      className="h-full bg-white rounded-full"
-                      style={{ width: `${Math.round(displayedVolume * 100)}%` }}
+                      className="w-full h-full bg-white rounded-full origin-left will-change-transform"
+                      style={{ transform: `scaleX(${displayedVolume})` }}
                     />
                   </div>
                 </div>
@@ -466,9 +527,8 @@ export function DynamicIslandView() {
               >
                 <ExternalLink className="w-3.5 h-3.5" />
               </button>
-            </div>
-          </div>
-        )}
+              </div>
+              </div>
             </div>
           </motion.div>
         )}

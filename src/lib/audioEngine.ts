@@ -200,6 +200,7 @@ class SonoraAudioEngine {
 
     deck.audio.addEventListener("error", () => {
       if (deck !== this.activeDeck) return;
+      deck.ready = false;
       const err = deck.audio.error;
       this.callbacks?.onPlayingChange(false);
       this.callbacks?.onError(err ? `Error de reproducción (${err.code})` : "Error de audio");
@@ -446,7 +447,7 @@ class SonoraAudioEngine {
     this.resetDeckFilters(deck, 1);
 
     const url = this.streamUrlFor(videoId);
-    if (deck.audio.src !== url) {
+    if (deck.audio.src !== url || deck.audio.error !== null) {
       deck.ready = false;
       deck.loadedVideoId = videoId;
       deck.audio.src = url;

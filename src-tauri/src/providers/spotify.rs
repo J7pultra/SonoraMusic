@@ -402,6 +402,7 @@ pub struct SpotifyProvider {
     librespot_session: Arc<Mutex<Option<Session>>>,
     librespot_cooldown_until: Arc<AtomicU64>,
     ogg_cache: Arc<Mutex<OggMemoryCache>>,
+    ogg_in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     track_cache: Arc<RwLock<HashMap<String, Track>>>,
 }
 
@@ -423,6 +424,7 @@ impl SpotifyProvider {
             librespot_session: Arc::new(Mutex::new(None)),
             librespot_cooldown_until: Arc::new(AtomicU64::new(0)),
             ogg_cache: Arc::new(Mutex::new(OggMemoryCache::new(6))),
+            ogg_in_flight: Arc::new(Mutex::new(HashMap::new())),
             track_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -451,6 +453,7 @@ impl SpotifyProvider {
         }
         self.librespot_cooldown_until.store(0, Ordering::Relaxed);
         self.ogg_cache.lock().await.clear();
+        self.ogg_in_flight.lock().await.clear();
         self.track_cache.write().await.clear();
         clear_spotify_session_file()?;
         if let Ok(wv_dir) = spotify_webview_dir() {
@@ -1113,11 +1116,7 @@ impl SpotifyProvider {
         let val = self
             .pathfinder_query(
                 "fetchPlaylist",
-                json!({
-                    "uri": uri,
-                    "offset": 0,
-                    "limit": 100
-                }),
+                build_fetch_playlist_variables(&uri, 0, 100),
             )
             .await?;
 
@@ -1493,6 +1492,29 @@ impl SpotifyProvider {
         self.librespot_cooldown_until.load(Ordering::Relaxed) > now_secs()
     }
 
+    fn trigger_librespot_cooldown(&self) {
+        self.librespot_cooldown_until
+            .store(now_secs() + 300, Ordering::Relaxed);
+    }
+
+    async fn invalidate_librespot_session(&self) {
+        let mut guard = self.librespot_session.lock().await;
+        if let Some(s) = guard.take() {
+            s.shutdown();
+        }
+    }
+
+    async fn track_ogg_lock(&self, track_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.ogg_in_flight.lock().await;
+        if map.len() > 64 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(track_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     /// Resolves decrypted 320 kbps Ogg Vorbis audio bytes via librespot ONLY for verified Premium accounts.
     pub async fn resolve_premium_ogg_bytes(&self, track_id: &str) -> Result<(Bytes, String), String> {
         let clean_id = track_id.strip_prefix("spotify:track:").unwrap_or(track_id);
@@ -1511,41 +1533,38 @@ impl SpotifyProvider {
             return Err("librespot cooldown active; using YouTube Music stream fallback".to_string());
         }
 
+        // Coalesce concurrent Range/retry requests for the same track so librespot downloads once.
+        let track_lock = self.track_ogg_lock(clean_id).await;
+        let _in_flight_guard = track_lock.lock().await;
+
+        if let Some(cached) = self.ogg_cache.lock().await.get(clean_id) {
+            return Ok(cached);
+        }
+        if self.librespot_cooldown_until.load(Ordering::Relaxed) > now_secs() {
+            return Err("librespot cooldown active; using YouTube Music stream fallback".to_string());
+        }
+
         let (token, _, _) = self.ensure_valid_token().await?;
 
         let session = {
             let mut guard = self.librespot_session.lock().await;
-            if let Some(existing) = guard.as_ref() {
-                if !existing.is_invalid() {
-                    existing.clone()
-                } else {
-                    match tokio::time::timeout(Duration::from_secs(5), Self::connect_librespot(&token)).await {
-                        Ok(Ok(s)) => {
-                            *guard = Some(s.clone());
-                            s
-                        }
-                        Ok(Err(e)) => {
-                            self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
-                            return Err(e);
-                        }
-                        Err(_) => {
-                            self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
-                            return Err("librespot connect timed out".to_string());
-                        }
-                    }
-                }
+            let reuse = guard.as_ref().filter(|s| !s.is_invalid()).cloned();
+            if let Some(existing) = reuse {
+                existing
             } else {
-                match tokio::time::timeout(Duration::from_secs(5), Self::connect_librespot(&token)).await {
+                match tokio::time::timeout(Duration::from_secs(8), Self::connect_librespot(&token)).await {
                     Ok(Ok(s)) => {
                         *guard = Some(s.clone());
                         s
                     }
                     Ok(Err(e)) => {
-                        self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                        *guard = None;
+                        self.trigger_librespot_cooldown();
                         return Err(e);
                     }
                     Err(_) => {
-                        self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                        *guard = None;
+                        self.trigger_librespot_cooldown();
                         return Err("librespot connect timed out".to_string());
                     }
                 }
@@ -1556,14 +1575,16 @@ impl SpotifyProvider {
             .map_err(|e| format!("Invalid Spotify track id '{clean_id}': {e}"))?;
         let track_uri = SpotifyUri::Track { id: spot_id };
 
-        let meta = match tokio::time::timeout(Duration::from_secs(5), SpotMetaTrack::get(&session, &track_uri)).await {
+        let meta = match tokio::time::timeout(Duration::from_secs(6), SpotMetaTrack::get(&session, &track_uri)).await {
             Ok(Ok(m)) => m,
             Ok(Err(e)) => {
-                self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                self.invalidate_librespot_session().await;
+                self.trigger_librespot_cooldown();
                 return Err(format!("librespot metadata error for {clean_id}: {e}"));
             }
             Err(_) => {
-                self.librespot_cooldown_until.store(now_secs() + 300, Ordering::Relaxed);
+                self.invalidate_librespot_session().await;
+                self.trigger_librespot_cooldown();
                 return Err(format!("librespot metadata timed out for {clean_id}"));
             }
         };
@@ -1584,36 +1605,80 @@ impl SpotifyProvider {
             })
             .ok_or_else(|| format!("No playable Ogg Vorbis stream for {clean_id}"))?;
 
-        let key = session
-            .audio_key()
-            .request(spot_id, file_id)
-            .await
-            .map_err(|e| format!("librespot audio key error: {e}"))?;
-
-        let audio_file = AudioFile::open(&session, file_id, 512 * 1024)
-            .await
-            .map_err(|e| format!("librespot AudioFile open error: {e}"))?;
-
-        let ogg_bytes = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
-            let mut decrypted = AudioDecrypt::new(Some(key), audio_file);
-            let mut raw = Vec::new();
-            decrypted
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("Error decrypting Spotify OGG stream: {e}"))?;
-
-            // Spotify OGG files have a 167-byte (0xa7) proprietary header before the standard OggS container magic
-            let ogg_start = raw
-                .windows(4)
-                .take(512)
-                .position(|w| w == b"OggS")
-                .unwrap_or(if raw.len() > 167 { 167 } else { 0 });
-
-            Ok(Bytes::from(raw[ogg_start..].to_vec()))
-        })
+        let key = match tokio::time::timeout(
+            Duration::from_secs(6),
+            session.audio_key().request(spot_id, file_id),
+        )
         .await
-        .map_err(|e| format!("librespot decode task panicked: {e}"))??;
+        {
+            Ok(Ok(k)) => k,
+            Ok(Err(e)) => {
+                self.invalidate_librespot_session().await;
+                self.trigger_librespot_cooldown();
+                return Err(format!("librespot audio key error: {e}"));
+            }
+            Err(_) => {
+                self.invalidate_librespot_session().await;
+                self.trigger_librespot_cooldown();
+                return Err("librespot audio key timed out".to_string());
+            }
+        };
+
+        let audio_file = match tokio::time::timeout(
+            Duration::from_secs(8),
+            AudioFile::open(&session, file_id, 512 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                self.trigger_librespot_cooldown();
+                return Err(format!("librespot AudioFile open error: {e}"));
+            }
+            Err(_) => {
+                self.trigger_librespot_cooldown();
+                return Err("librespot AudioFile open timed out".to_string());
+            }
+        };
+
+        // Enable sequential streaming read-ahead so librespot fetches large chunks instead of 64 KB probes.
+        if let Ok(ctrl) = audio_file.get_stream_loader_controller() {
+            ctrl.set_stream_mode();
+        }
+
+        let decode_fut = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
+            let mut decrypted = AudioDecrypt::new(Some(key), audio_file);
+            let mut raw = Vec::with_capacity(4 * 1024 * 1024);
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                match decrypted.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) => return Err(format!("Error decrypting Spotify OGG stream: {e}")),
+                }
+            }
+
+            extract_ogg_payload(&raw)
+        });
+
+        let ogg_bytes = match tokio::time::timeout(Duration::from_secs(25), decode_fut).await {
+            Ok(Ok(Ok(b))) => b,
+            Ok(Ok(Err(e))) => {
+                self.trigger_librespot_cooldown();
+                return Err(e);
+            }
+            Ok(Err(e)) => {
+                self.trigger_librespot_cooldown();
+                return Err(format!("librespot decode task panicked: {e}"));
+            }
+            Err(_) => {
+                self.trigger_librespot_cooldown();
+                return Err(format!("librespot stream download timed out for {clean_id}"));
+            }
+        };
 
         if ogg_bytes.is_empty() {
+            self.trigger_librespot_cooldown();
             return Err("Empty decrypted Spotify OGG stream".to_string());
         }
 
@@ -2348,6 +2413,24 @@ fn parse_pf_artist_item(v: &Value) -> Option<MediaItem> {
     })
 }
 
+fn build_fetch_playlist_variables(uri: &str, offset: usize, limit: usize) -> Value {
+    json!({
+        "uri": uri,
+        "offset": offset,
+        "limit": limit,
+        "enableWatchFeedEntrypoint": false,
+        "includeEpisodeContentRatingsV2": false
+    })
+}
+
+fn extract_ogg_payload(raw: &[u8]) -> Result<Bytes, String> {
+    // Spotify OGG files prepend a 167-byte (0xa7) proprietary header before the OggS container magic.
+    let Some(ogg_start) = raw.windows(4).take(512).position(|w| w == b"OggS") else {
+        return Err("Decrypted Spotify stream did not contain OggS header".to_string());
+    };
+    Ok(Bytes::from(raw[ogg_start..].to_vec()))
+}
+
 fn extract_pathfinder_hashes(js: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(re) = Regex::new(r#""([a-zA-Z0-9_-]+)"\s*,\s*"(?:query|mutation)"\s*,\s*"([a-f0-9]{64})""#) else {
@@ -2429,5 +2512,24 @@ mod tests {
             hashes.get("addToLibrary").map(String::as_str),
             Some("896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148")
         );
+    }
+
+    #[test]
+    fn fetch_playlist_variables_include_watch_feed_flag() {
+        let vars = build_fetch_playlist_variables("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", 0, 100);
+        assert_eq!(vars.get("uri").and_then(|v| v.as_str()), Some("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"));
+        assert_eq!(vars.get("enableWatchFeedEntrypoint").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(vars.get("includeEpisodeContentRatingsV2").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn extract_ogg_payload_strips_spotify_header_and_rejects_corrupt_data() {
+        let mut valid = vec![0xAAu8; 167];
+        valid.extend_from_slice(b"OggS\x00\x02rest");
+        let out = extract_ogg_payload(&valid).expect("should find OggS magic");
+        assert!(out.starts_with(b"OggS"));
+
+        let corrupt = vec![0xBBu8; 300];
+        assert!(extract_ogg_payload(&corrupt).is_err());
     }
 }

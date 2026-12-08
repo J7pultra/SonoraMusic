@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Auto,
     [string]$Version = "",
     [string]$Notes = ""
@@ -71,7 +71,7 @@ if (-not $installer) {
 }
 
 $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-$sumsPath = Join-Path $nsisDir "SHA256SUMS.txt"
+$sumsPath = Join-Path (Resolve-Path $nsisDir).Path "SHA256SUMS.txt"
 [System.IO.File]::WriteAllText($sumsPath, "$hash  $($installer.Name)`n", (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Creando commit, tag $Tag y push a GitHub..."

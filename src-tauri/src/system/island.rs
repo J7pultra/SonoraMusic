@@ -18,8 +18,8 @@ const TOAST_H: f64 = 48.0;
 const EXPANDED_W: f64 = 720.0;
 const EXPANDED_H: f64 = 84.0;
 
-const SHOW_DEBOUNCE_MS: u64 = 140;
-const HIDE_ANIM_MS: u64 = 190;
+const SHOW_DEBOUNCE_MS: u64 = 120;
+const HIDE_ANIM_MS: u64 = 220;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,7 +160,7 @@ impl IslandController {
             st.leave_started_at = None;
             st.ignore_release_at = None;
             if !pinned && !st.hover_active {
-                st.ignore_release_at = Some(Instant::now() + Duration::from_millis(320));
+                st.ignore_release_at = Some(Instant::now() + Duration::from_millis(220));
             }
         }
         let _ = app.emit_to("island", "island:pinned", pinned);
@@ -473,7 +473,7 @@ async fn run_island_watcher(app: AppHandle, ctrl: IslandController) {
             continue;
         }
 
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
 
         // Safety fallback: if main regained OS focus (Alt+Tab back), hide cleanly unless mode == always
         if config_mode == "on_background"
@@ -545,10 +545,10 @@ async fn run_island_watcher(app: AppHandle, ctrl: IslandController) {
                     None => {
                         st.leave_started_at = Some(now);
                     }
-                    Some(started) if now.duration_since(started) >= Duration::from_millis(280) => {
+                    Some(started) if now.duration_since(started) >= Duration::from_millis(180) => {
                         st.hover_active = false;
                         st.leave_started_at = None;
-                        st.ignore_release_at = Some(now + Duration::from_millis(320));
+                        st.ignore_release_at = Some(now + Duration::from_millis(220));
                         emit_hover = Some(false);
                     }
                     Some(_) => {}

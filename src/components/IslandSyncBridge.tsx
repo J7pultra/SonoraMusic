@@ -35,7 +35,12 @@ export function IslandSyncBridge() {
   const likedOverrides = useLibraryStore((s) => s.likedOverrides);
 
   const visibleRef = useRef(false);
+  const playingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    playingRef.current = isPlaying;
+  }, [isPlaying]);
 
   useEffect(() => {
     const pushSync = () => {
@@ -51,7 +56,7 @@ export function IslandSyncBridge() {
       if (visible) {
         pushSync();
         timerRef.current = window.setInterval(() => {
-          if (visibleRef.current) {
+          if (visibleRef.current && playingRef.current) {
             pushSync();
           }
         }, 250);
