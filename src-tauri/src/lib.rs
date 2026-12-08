@@ -47,6 +47,7 @@ pub fn shutdown_app(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
         st.island.shutdown(app);
         st.offline_downloader.shutdown();
+        st.proxy.bridge.shutdown_potoken(app);
         let _ = st.discord_tx.send(RpcCommand::Shutdown);
         if let Ok(mut smtc) = st.smtc.lock() {
             smtc.set_stopped();
@@ -56,6 +57,7 @@ pub fn shutdown_app(app: &AppHandle) {
     for label in [
         "island",
         "overlay",
+        "potoken-worker",
         "google-login",
         "google-refresh",
         "spotify-login",
@@ -100,6 +102,7 @@ pub(crate) fn configure_webview2_lockdown(_win: &tauri::WebviewWindow) {}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_config = load_config();
+    let _ = crate::config::cleanup_legacy_spotify_cache();
     let initial_session = load_session();
 
     let shared_config = Arc::new(RwLock::new(initial_config.clone()));
@@ -199,6 +202,7 @@ pub fn run() {
                 configure_webview2_lockdown(&main_win);
                 innertube.set_app_handle(app_handle.clone());
                 spotify_provider.set_app_handle(app_handle.clone());
+                bridge.set_app_handle(app_handle.clone());
 
                 app.manage(AppState {
                     auth: Arc::clone(&shared_auth),
@@ -337,10 +341,17 @@ pub fn run() {
             commands::get_next_queue,
             commands::get_lyrics,
             commands::set_like_status,
+            commands::create_playlist,
+            commands::add_tracks_to_playlist,
+            commands::remove_tracks_from_playlist,
+            commands::update_playlist_details,
             commands::get_stream_base_url,
             commands::get_track_duration,
             commands::get_track_quality_badge,
             commands::prefetch_track,
+            commands::prefetch_upcoming_tracks,
+            commands::get_audio_candidates,
+            commands::set_audio_match_override,
             commands::sync_playback_state,
             commands::get_config,
             commands::update_config,

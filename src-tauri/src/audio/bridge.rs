@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,48 +10,46 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use url::Url;
 
 use crate::audio::cache::AudioCache;
 use crate::audio::cipher::PlayerCipher;
+use crate::audio::matcher::{
+    make_match_record, rank_candidates_for_ui, score_candidate, AudioVersionCandidate,
+    BridgeMatchRecord, CandidateInput, MatchSourceKind, QueryProfile, StoredBridgeMatchEntry,
+    MIN_ACCEPTABLE_SCORE,
+};
+use crate::audio::potoken::PoTokenService;
 use crate::auth::sapisid::{unix_timestamp_secs, WEB_REMIX_USER_AGENT};
-use crate::config::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::config::{app_data_dir, atomic_write_json, read_json_or_default, ytdlp_cache_dir};
 use crate::innertube::lyrics::{clean_artist_name, clean_track_title};
 use crate::logger::log_internal;
 use crate::models::Track;
 use crate::offline::ytdlp::ensure_ytdlp_binary;
+use crate::providers::soundcloud::{
+    extract_client_id_from_js, extract_script_urls, is_track_snipped, parse_transcodings,
+    select_stream_from_track_json,
+};
 use crate::providers::ProviderKind;
 
 const MATCH_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
+const NEGATIVE_CACHE_TTL_SECS: u64 = 3600;
+const SOUNDCLOUD_CID_TTL_SECS: u64 = 6 * 3600;
 const VISITOR_DATA_TTL_SECS: u64 = 25 * 60;
 const URL_CACHE_DEFAULT_TTL_SECS: u64 = 1800;
 const LEVEL1_BREAKER_SECS: u64 = 20 * 60;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const MIN_PROBE_BYTES: usize = 512;
 const PIPE_FIRST_CHUNK_MIN_BYTES: usize = 64 * 1024;
-
-const NEGATIVE_KEYWORDS: &[&str] = &[
-    "live",
-    "en vivo",
-    "remix",
-    "slowed",
-    "reverb",
-    "nightcore",
-    "sped up",
-    "karaoke",
-    "cover",
-    "instrumental",
-    "8d audio",
-    "reaction",
-    "concert",
-];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +94,16 @@ pub struct BridgeCandidate {
     pub title: String,
     pub channel: String,
     pub duration_secs: Option<u64>,
+    pub thumbnail_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct BridgeScCandidate {
+    track_id: String,
+    title: String,
+    artist: String,
+    duration_secs: Option<u64>,
+    thumbnail_url: String,
 }
 
 #[derive(Debug)]
@@ -132,15 +142,9 @@ pub enum ResolvedBridgeStream {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedBridgeMatch {
-    video_id: String,
-    matched_at: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct BridgeMatchDiskStore {
-    matches: HashMap<String, CachedBridgeMatch>,
+    matches: HashMap<String, StoredBridgeMatchEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,12 +171,13 @@ fn configure_hidden(_cmd: &mut Command) {}
 
 /// 100% isolated anonymous audio resolver and track matcher.
 /// Never reads or sends Google user cookies (`session.json`), SAPISIDHASH, or AuthSession.
-const LEVEL1_CLIENTS: [&str; 5] = [
+const LEVEL1_CLIENTS: [&str; 6] = [
+    "TVHTML5",
+    "WEB_REMIX",
     "ANDROID_VR",
     "IOS",
     "IOS_MUSIC",
     "ANDROID_MUSIC",
-    "WEB_REMIX",
 ];
 
 #[derive(Clone)]
@@ -181,12 +186,17 @@ pub struct AnonymousAudioBridge {
     http1: Client,
     cache: AudioCache,
     cipher: PlayerCipher,
+    potoken: PoTokenService,
     visitor_data: Arc<RwLock<Option<(String, u64)>>>,
-    match_cache: Arc<RwLock<HashMap<String, CachedBridgeMatch>>>,
+    match_cache: Arc<RwLock<HashMap<String, BridgeMatchRecord>>>,
+    negative_cache: Arc<RwLock<HashMap<String, u64>>>,
+    soundcloud_cid: Arc<RwLock<Option<(String, u64)>>>,
     url_cache: Arc<RwLock<HashMap<String, CachedBridgeStream>>>,
     in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     level1_breaker_until: Arc<AtomicU64>,
     client_breakers: Arc<std::sync::RwLock<HashMap<String, u64>>>,
+    stream_gen_counter: Arc<AtomicU64>,
+    stream_gen_tx: Arc<watch::Sender<u64>>,
 }
 
 impl AnonymousAudioBridge {
@@ -213,18 +223,54 @@ impl AnonymousAudioBridge {
 
         let initial_matches = Self::load_match_store();
 
+        let cipher = PlayerCipher::new();
+        let potoken = PoTokenService::new();
+        cipher.set_potoken_service(potoken.clone());
+        let (stream_gen_tx, _stream_gen_rx) = watch::channel(0u64);
+
         Self {
             http,
             http1,
             cache,
-            cipher: PlayerCipher::new(),
+            cipher,
+            potoken,
             visitor_data: Arc::new(RwLock::new(None)),
             match_cache: Arc::new(RwLock::new(initial_matches)),
+            negative_cache: Arc::new(RwLock::new(HashMap::new())),
+            soundcloud_cid: Arc::new(RwLock::new(None)),
             url_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             level1_breaker_until: Arc::new(AtomicU64::new(0)),
             client_breakers: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            stream_gen_counter: Arc::new(AtomicU64::new(0)),
+            stream_gen_tx: Arc::new(stream_gen_tx),
         }
+    }
+
+    pub fn begin_active_stream(&self) -> u64 {
+        let next = self.stream_gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.stream_gen_tx.send(next);
+        next
+    }
+
+    pub fn current_stream_gen(&self) -> u64 {
+        self.stream_gen_counter.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe_stream_gen(&self) -> watch::Receiver<u64> {
+        self.stream_gen_tx.subscribe()
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        self.potoken.set_app_handle(app);
+    }
+
+    pub fn shutdown_potoken(&self, app: &AppHandle) {
+        self.potoken.shutdown(app);
+    }
+
+    pub fn potoken(&self) -> &PoTokenService {
+        &self.potoken
     }
 
     pub fn is_client_breaker_open(&self, client_name: &str) -> bool {
@@ -316,31 +362,46 @@ impl AnonymousAudioBridge {
         app_data_dir().ok().map(|d| d.join("bridge_matches.json"))
     }
 
-    fn load_match_store() -> HashMap<String, CachedBridgeMatch> {
+    fn load_match_store() -> HashMap<String, BridgeMatchRecord> {
         let Some(path) = Self::match_store_path() else {
             return HashMap::new();
         };
         let store: BridgeMatchDiskStore = read_json_or_default(&path);
-        let now = unix_timestamp_secs();
+        let now = unix_timestamp_secs() as i64;
         store
             .matches
             .into_iter()
-            .filter(|(_, v)| !v.video_id.is_empty() && now.saturating_sub(v.matched_at) < MATCH_CACHE_TTL_SECS)
+            .map(|(k, v)| (k, v.into_record()))
+            .filter(|(_, v)| {
+                !v.resolved_id.is_empty()
+                    && (v.pinned_by_user
+                        || now.saturating_sub(v.updated_at) < MATCH_CACHE_TTL_SECS as i64)
+            })
             .collect()
     }
 
-    fn persist_match_store_snapshot(snapshot: HashMap<String, CachedBridgeMatch>) {
+    fn persist_match_store_snapshot(snapshot: HashMap<String, BridgeMatchRecord>) {
         let Some(path) = Self::match_store_path() else {
             return;
         };
         tokio::spawn(async move {
-            let trimmed: HashMap<String, CachedBridgeMatch> = if snapshot.len() > 2500 {
-                let mut pairs: Vec<(String, CachedBridgeMatch)> = snapshot.into_iter().collect();
-                pairs.sort_by(|a, b| b.1.matched_at.cmp(&a.1.matched_at));
+            let trimmed: HashMap<String, StoredBridgeMatchEntry> = if snapshot.len() > 2500 {
+                let mut pairs: Vec<(String, BridgeMatchRecord)> = snapshot.into_iter().collect();
+                pairs.sort_by(|a, b| {
+                    b.1.pinned_by_user
+                        .cmp(&a.1.pinned_by_user)
+                        .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+                });
                 pairs.truncate(2000);
-                pairs.into_iter().collect()
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (k, StoredBridgeMatchEntry::Rich(v)))
+                    .collect()
             } else {
                 snapshot
+                    .into_iter()
+                    .map(|(k, v)| (k, StoredBridgeMatchEntry::Rich(v)))
+                    .collect()
             };
             let _ = atomic_write_json(&path, &BridgeMatchDiskStore { matches: trimmed });
         });
@@ -364,10 +425,30 @@ impl AnonymousAudioBridge {
     pub async fn clear_caches(&self) {
         self.url_cache.write().await.clear();
         self.match_cache.write().await.clear();
+        self.negative_cache.write().await.clear();
         *self.visitor_data.write().await = None;
         if let Some(path) = Self::match_store_path() {
             let _ = fs::remove_file(path);
         }
+    }
+
+    pub async fn is_negative_cached(&self, provider: ProviderKind, track_id: &str) -> bool {
+        let mkey = Self::match_cache_key(provider, track_id);
+        let now = unix_timestamp_secs();
+        self.negative_cache
+            .read()
+            .await
+            .get(&mkey)
+            .copied()
+            .is_some_and(|until| until > now)
+    }
+
+    pub async fn mark_negative_cache(&self, provider: ProviderKind, track_id: &str) {
+        let mkey = Self::match_cache_key(provider, track_id);
+        self.negative_cache
+            .write()
+            .await
+            .insert(mkey, unix_timestamp_secs() + NEGATIVE_CACHE_TTL_SECS);
     }
 
     async fn get_visitor_data(&self) -> Option<String> {
@@ -403,130 +484,319 @@ impl AnonymousAudioBridge {
         None
     }
 
-    /// Precision track matching using ISRC first (when available), then cleaned query with strict scoring.
-    /// Completely isolated from user Google cookies.
-    pub async fn match_track(&self, query: &BridgeTrackQuery) -> Result<String, String> {
+    /// 4-pass progressive multi-source matching (ISRC -> YTM Songs+Videos -> YouTube General -> SoundCloud Anonymous).
+    /// Completely isolated from user Google cookies, with strict `MIN_ACCEPTABLE_SCORE = 65` and 1-hour negative cache.
+    pub async fn match_track(&self, query: &BridgeTrackQuery) -> Result<BridgeMatchRecord, String> {
         if query.provider == ProviderKind::YouTubeMusic && !query.track_id.trim().is_empty() {
-            return Ok(query.track_id.trim().to_string());
+            return Ok(make_match_record(
+                MatchSourceKind::YouTube,
+                query.track_id.trim().to_string(),
+                query.title.clone(),
+                query.artist.clone(),
+                query.duration_secs.unwrap_or(0),
+                String::new(),
+                150,
+                false,
+            ));
         }
 
         let mkey = Self::match_cache_key(query.provider, &query.track_id);
-        let now = unix_timestamp_secs();
+        let now = unix_timestamp_secs() as i64;
         if let Some(cached) = self.match_cache.read().await.get(&mkey).cloned() {
-            if now.saturating_sub(cached.matched_at) < MATCH_CACHE_TTL_SECS {
-                return Ok(cached.video_id);
+            if cached.pinned_by_user
+                || now.saturating_sub(cached.updated_at) < MATCH_CACHE_TTL_SECS as i64
+            {
+                return Ok(cached);
             }
+        }
+        if self.is_negative_cached(query.provider, &query.track_id).await {
+            return Err("TRACK_UNAVAILABLE".to_string());
         }
 
         let lock = self.track_lock(&format!("match:{mkey}")).await;
         let _guard = lock.lock().await;
 
         if let Some(cached) = self.match_cache.read().await.get(&mkey).cloned() {
-            if unix_timestamp_secs().saturating_sub(cached.matched_at) < MATCH_CACHE_TTL_SECS {
-                return Ok(cached.video_id);
+            let now2 = unix_timestamp_secs() as i64;
+            if cached.pinned_by_user
+                || now2.saturating_sub(cached.updated_at) < MATCH_CACHE_TTL_SECS as i64
+            {
+                return Ok(cached);
             }
         }
+        if self.is_negative_cached(query.provider, &query.track_id).await {
+            return Err("TRACK_UNAVAILABLE".to_string());
+        }
 
-        let clean_title = clean_bridge_title(&query.title);
-        let clean_artist = clean_bridge_artist(&query.artist);
+        let profile = QueryProfile::new(
+            &query.title,
+            &query.artist,
+            query.album.as_deref(),
+            query.duration_secs,
+        );
+        let (ytm_structured_q, yt_audio_q, relaxed_q) = profile.build_search_queries();
+        let vd = self.get_visitor_data().await;
 
-        let mut search_queries: Vec<String> = Vec::new();
+        let mut pool: Vec<CandidateInput> = Vec::new();
+        let mut best: Option<(CandidateInput, i32)> = None;
+
+        // Pass 1: Exact ISRC search in YouTube Music
         if let Some(isrc) = query
             .isrc
             .as_deref()
             .map(str::trim)
             .filter(|s| s.len() >= 8)
         {
-            search_queries.push(format!("\"{isrc}\""));
-        }
-
-        let base_term = if !clean_artist.is_empty() && !clean_title.is_empty() {
-            format!("{clean_artist} - {clean_title}")
-        } else if !clean_title.is_empty() {
-            clean_title.clone()
-        } else {
-            format!("{} {}", query.artist.trim(), query.title.trim())
-                .trim()
-                .to_string()
-        };
-
-        if !base_term.is_empty() {
-            search_queries.push(format!("{base_term} official audio"));
-            search_queries.push(base_term.clone());
-        }
-        if !query.artist.trim().is_empty() && !query.title.trim().is_empty() {
-            let raw_q = format!("{} - {}", query.artist.trim(), query.title.trim());
-            if !search_queries.contains(&raw_q) {
-                search_queries.push(raw_q);
+            let isrc_cands = self.search_ytm_with_params(isrc, None, vd.as_deref()).await;
+            for c in isrc_cands.into_iter().take(6) {
+                let ci = CandidateInput {
+                    source: MatchSourceKind::YouTube,
+                    resolved_id: c.video_id,
+                    title: c.title,
+                    artist_or_channel: c.channel,
+                    duration_secs: c.duration_secs,
+                    thumbnail_url: c.thumbnail_url,
+                    isrc_matched: true,
+                };
+                let sc = score_candidate(&profile, &ci);
+                if best.as_ref().is_none_or(|(_, b)| sc > *b) {
+                    best = Some((ci.clone(), sc));
+                }
+                pool.push(ci);
             }
         }
 
-        let mut best: Option<(BridgeCandidate, i32)> = None;
-
-        for (idx, q) in search_queries.iter().enumerate() {
-            let candidates = self.search_anonymous_candidates(q).await;
-            if candidates.is_empty() {
-                continue;
+        // Pass 2: Structured YouTube Music (Songs + Videos, top 8)
+        if best.as_ref().is_none_or(|(_, sc)| *sc < 95) && !ytm_structured_q.is_empty() {
+            let (songs, videos) = tokio::join!(
+                self.search_ytm_with_params(
+                    &ytm_structured_q,
+                    Some("EgWKAQIIAWoSEAMQBBAJEAoQChAFEBEQEBAV"),
+                    vd.as_deref(),
+                ),
+                self.search_ytm_with_params(&ytm_structured_q, None, vd.as_deref()),
+            );
+            for c in songs.into_iter().take(5).chain(videos.into_iter().take(4)) {
+                let ci = CandidateInput {
+                    source: MatchSourceKind::YouTube,
+                    resolved_id: c.video_id,
+                    title: c.title,
+                    artist_or_channel: c.channel,
+                    duration_secs: c.duration_secs,
+                    thumbnail_url: c.thumbnail_url,
+                    isrc_matched: false,
+                };
+                let sc = score_candidate(&profile, &ci);
+                if best.as_ref().is_none_or(|(_, b)| sc > *b) {
+                    best = Some((ci.clone(), sc));
+                }
+                pool.push(ci);
             }
-            for cand in candidates {
-                let sc = score_bridge_candidate(query, &cand);
-                if best.as_ref().is_none_or(|(_, best_sc)| sc > *best_sc) {
-                    best = Some((cand, sc));
+        }
+
+        // Pass 3: Public YouTube General Search (`WEB`, zero cookies)
+        if best.as_ref().is_none_or(|(_, sc)| *sc < 85) && !yt_audio_q.is_empty() {
+            let yt_cands = self.search_yt_web_anonymous(&yt_audio_q, vd.as_deref()).await;
+            for c in yt_cands.into_iter().take(8) {
+                let ci = CandidateInput {
+                    source: MatchSourceKind::YouTube,
+                    resolved_id: c.video_id,
+                    title: c.title,
+                    artist_or_channel: c.channel,
+                    duration_secs: c.duration_secs,
+                    thumbnail_url: c.thumbnail_url,
+                    isrc_matched: false,
+                };
+                let sc = score_candidate(&profile, &ci);
+                if best.as_ref().is_none_or(|(_, b)| sc > *b) {
+                    best = Some((ci.clone(), sc));
+                }
+                pool.push(ci);
+            }
+
+            if best.as_ref().is_none_or(|(_, sc)| *sc < MIN_ACCEPTABLE_SCORE)
+                && !relaxed_q.is_empty()
+                && relaxed_q != yt_audio_q
+            {
+                let yt_relaxed = self.search_yt_web_anonymous(&relaxed_q, vd.as_deref()).await;
+                for c in yt_relaxed.into_iter().take(8) {
+                    let ci = CandidateInput {
+                        source: MatchSourceKind::YouTube,
+                        resolved_id: c.video_id,
+                        title: c.title,
+                        artist_or_channel: c.channel,
+                        duration_secs: c.duration_secs,
+                        thumbnail_url: c.thumbnail_url,
+                        isrc_matched: false,
+                    };
+                    let sc = score_candidate(&profile, &ci);
+                    if best.as_ref().is_none_or(|(_, b)| sc > *b) {
+                        best = Some((ci.clone(), sc));
+                    }
+                    pool.push(ci);
                 }
             }
-            if best.as_ref().is_some_and(|(_, sc)| *sc >= 60) {
-                break;
-            }
-            // Stop early on strong ISRC match
-            if idx == 0 && query.isrc.is_some() && best.as_ref().is_some_and(|(_, sc)| *sc >= 35) {
-                break;
+        }
+
+        // Pass 4: Anonymous SoundCloud fallback (skips 30s SNIP previews)
+        if best.as_ref().is_none_or(|(_, sc)| *sc < MIN_ACCEPTABLE_SCORE) {
+            let sc_q = if !relaxed_q.is_empty() {
+                relaxed_q.as_str()
+            } else {
+                ytm_structured_q.as_str()
+            };
+            let sc_cands = self.search_soundcloud_anonymous(sc_q, 8).await;
+            for c in sc_cands {
+                let ci = CandidateInput {
+                    source: MatchSourceKind::SoundCloud,
+                    resolved_id: c.track_id,
+                    title: c.title,
+                    artist_or_channel: c.artist,
+                    duration_secs: c.duration_secs,
+                    thumbnail_url: c.thumbnail_url,
+                    isrc_matched: false,
+                };
+                let sc = score_candidate(&profile, &ci);
+                if best.as_ref().is_none_or(|(_, b)| sc > *b) {
+                    best = Some((ci.clone(), sc));
+                }
+                pool.push(ci);
             }
         }
 
-        let (winner, score) = best.ok_or_else(|| {
-            format!(
-                "No se encontró coincidencia de audio para '{}' - '{}'",
-                query.title, query.artist
-            )
-        })?;
+        let _ = pool;
+        match best {
+            Some((winner, score)) if score >= MIN_ACCEPTABLE_SCORE => {
+                log_internal(
+                    "bridge",
+                    &format!(
+                        "Matched {} ({:?}) -> {:?}:{} ('{}' by '{}', score={score})",
+                        query.track_id,
+                        query.provider,
+                        winner.source,
+                        winner.resolved_id,
+                        winner.title,
+                        winner.artist_or_channel
+                    ),
+                );
 
-        log_internal(
-            "bridge",
-            &format!(
-                "Matched {} ({:?}) -> {} ('{}' by '{}', score={score})",
-                query.track_id, query.provider, winner.video_id, winner.title, winner.channel
-            ),
+                let record = make_match_record(
+                    winner.source,
+                    winner.resolved_id,
+                    winner.title,
+                    winner.artist_or_channel,
+                    winner.duration_secs.unwrap_or(0),
+                    winner.thumbnail_url,
+                    score,
+                    false,
+                );
+                let snapshot = {
+                    let mut guard = self.match_cache.write().await;
+                    guard.insert(mkey, record.clone());
+                    guard.clone()
+                };
+                Self::persist_match_store_snapshot(snapshot);
+                Ok(record)
+            }
+            Some((rejected, score)) => {
+                log_internal(
+                    "bridge",
+                    &format!(
+                        "Rejected low-score match for '{}' - '{}' (best='{}' by '{}' score={score} < {MIN_ACCEPTABLE_SCORE}); cached unavailable 1h",
+                        query.title, query.artist, rejected.title, rejected.artist_or_channel
+                    ),
+                );
+                self.mark_negative_cache(query.provider, &query.track_id).await;
+                Err("TRACK_UNAVAILABLE".to_string())
+            }
+            None => {
+                self.mark_negative_cache(query.provider, &query.track_id).await;
+                Err("TRACK_UNAVAILABLE".to_string())
+            }
+        }
+    }
+
+    pub async fn get_audio_candidates(&self, query: &BridgeTrackQuery) -> Vec<AudioVersionCandidate> {
+        let profile = QueryProfile::new(
+            &query.title,
+            &query.artist,
+            query.album.as_deref(),
+            query.duration_secs,
+        );
+        let (ytm_q, yt_q, relaxed_q) = profile.build_search_queries();
+        let vd = self.get_visitor_data().await;
+        let sc_q = if !relaxed_q.is_empty() {
+            relaxed_q.as_str()
+        } else {
+            ytm_q.as_str()
+        };
+
+        let (ytm_res, yt_res, sc_res) = tokio::join!(
+            self.search_ytm_with_params(&ytm_q, None, vd.as_deref()),
+            self.search_yt_web_anonymous(&yt_q, vd.as_deref()),
+            self.search_soundcloud_anonymous(sc_q, 6),
         );
 
-        let entry = CachedBridgeMatch {
-            video_id: winner.video_id.clone(),
-            matched_at: unix_timestamp_secs(),
-        };
+        let mut inputs = Vec::new();
+        for c in ytm_res.into_iter().take(6).chain(yt_res.into_iter().take(6)) {
+            inputs.push(CandidateInput {
+                source: MatchSourceKind::YouTube,
+                resolved_id: c.video_id,
+                title: c.title,
+                artist_or_channel: c.channel,
+                duration_secs: c.duration_secs,
+                thumbnail_url: c.thumbnail_url,
+                isrc_matched: false,
+            });
+        }
+        for c in sc_res {
+            inputs.push(CandidateInput {
+                source: MatchSourceKind::SoundCloud,
+                resolved_id: c.track_id,
+                title: c.title,
+                artist_or_channel: c.artist,
+                duration_secs: c.duration_secs,
+                thumbnail_url: c.thumbnail_url,
+                isrc_matched: false,
+            });
+        }
+
+        rank_candidates_for_ui(&profile, &inputs, 5)
+    }
+
+    pub async fn set_audio_match_override(
+        &self,
+        query: &BridgeTrackQuery,
+        candidate: &AudioVersionCandidate,
+    ) -> Result<(), String> {
+        let mkey = Self::match_cache_key(query.provider, &query.track_id);
+        let record = make_match_record(
+            candidate.source,
+            candidate.resolved_id.clone(),
+            candidate.title.clone(),
+            candidate.artist.clone(),
+            candidate.duration_secs.unwrap_or(0),
+            candidate.thumbnail_url.clone(),
+            999,
+            true,
+        );
+
         let snapshot = {
             let mut guard = self.match_cache.write().await;
-            guard.insert(mkey, entry);
+            guard.insert(mkey.clone(), record);
             guard.clone()
         };
         Self::persist_match_store_snapshot(snapshot);
-
-        Ok(winner.video_id)
+        self.negative_cache.write().await.remove(&mkey);
+        self.invalidate_video(&candidate.resolved_id).await;
+        self.cache.remove(&query.cache_key()).await;
+        Ok(())
     }
 
-    async fn search_anonymous_candidates(&self, query: &str) -> Vec<BridgeCandidate> {
-        let vd = self.get_visitor_data().await;
-        let mut results = self.search_ytm_anonymous(query, vd.as_deref()).await;
-        if results.is_empty() {
-            results = self.search_yt_web_anonymous(query, vd.as_deref()).await;
-        }
-        if results.is_empty() {
-            results = self.search_ytdlp_candidates(query).await;
-        }
-        results
-    }
-
-    async fn search_ytm_anonymous(
+    async fn search_ytm_with_params(
         &self,
         query: &str,
+        params: Option<&str>,
         visitor_data: Option<&str>,
     ) -> Vec<BridgeCandidate> {
         let mut client_ctx = json!({
@@ -541,14 +811,16 @@ impl AnonymousAudioBridge {
             }
         }
 
-        let body = json!({
+        let mut body = json!({
             "context": {
                 "client": client_ctx,
                 "user": { "lockedSafetyMode": false }
             },
             "query": query,
-            "params": "EgWKAQIIAWoSEAMQBBAJEAoQChAFEBEQEBAV" // Songs filter
         });
+        if let Some(p) = params {
+            body["params"] = Value::String(p.to_string());
+        }
 
         let mut req = self
             .http
@@ -625,57 +897,265 @@ impl AnonymousAudioBridge {
         out
     }
 
-    async fn search_ytdlp_candidates(&self, query: &str) -> Vec<BridgeCandidate> {
-        let Ok(bin) = ensure_ytdlp_binary(&self.http).await else {
-            return Vec::new();
-        };
-        let mut cmd = Command::new(&bin);
-        configure_hidden(&mut cmd);
-        cmd.args([
-            "--dump-json",
-            "--flat-playlist",
-            "--no-warnings",
-            "--ignore-errors",
-            &format!("ytsearch5:{query}"),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    async fn ensure_anon_soundcloud_client_id(&self) -> Option<String> {
+        let now = unix_timestamp_secs();
+        if let Some((cid, ts)) = self.soundcloud_cid.read().await.clone() {
+            if now.saturating_sub(ts) < SOUNDCLOUD_CID_TTL_SECS && cid.len() == 32 {
+                return Some(cid);
+            }
+        }
+        if let Ok(path) = crate::config::soundcloud_client_id_path() {
+            #[derive(Deserialize, Default)]
+            struct CidFile {
+                #[serde(default)]
+                client_id: String,
+                #[serde(default)]
+                updated_at: u64,
+            }
+            let cached: CidFile = read_json_or_default(&path);
+            if cached.client_id.len() == 32 && now.saturating_sub(cached.updated_at) < 86_400 {
+                *self.soundcloud_cid.write().await = Some((cached.client_id.clone(), now));
+                return Some(cached.client_id);
+            }
+        }
 
-        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await else {
+        let html = self
+            .http
+            .get("https://soundcloud.com")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        let scripts = extract_script_urls(&html);
+        for s_url in scripts.into_iter().rev().take(8) {
+            if let Ok(resp) = self.http.get(&s_url).timeout(Duration::from_secs(5)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(js) = resp.text().await {
+                        if let Some(cid) = extract_client_id_from_js(&js) {
+                            *self.soundcloud_cid.write().await = Some((cid.clone(), now));
+                            return Some(cid);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn search_soundcloud_anonymous(&self, query: &str, limit: usize) -> Vec<BridgeScCandidate> {
+        let Some(cid) = self.ensure_anon_soundcloud_client_id().await else {
             return Vec::new();
         };
-        let txt = String::from_utf8_lossy(&output.stdout);
-        txt.lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter_map(|v| {
-                let video_id = v.get("id").and_then(Value::as_str)?.trim().to_string();
-                if video_id.is_empty() {
-                    return None;
+        let encoded_q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+        let url = format!(
+            "https://api-v2.soundcloud.com/search/tracks?q={encoded_q}&limit={limit}&client_id={cid}"
+        );
+        let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(5)).send().await else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let Some(collection) = val.get("collection").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for item in collection {
+            let transcodings = parse_transcodings(item);
+            if is_track_snipped(item, &transcodings, false) || transcodings.is_empty() {
+                continue;
+            }
+            let Some(tid) = item.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let artist = item
+                .pointer("/user/username")
+                .or_else(|| item.pointer("/publisher_metadata/artist"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let duration_secs = item
+                .get("duration")
+                .and_then(Value::as_u64)
+                .map(|ms| ms / 1000);
+            let thumb = item
+                .get("artwork_url")
+                .and_then(Value::as_str)
+                .map(|s| s.replace("-large", "-t500x500"))
+                .unwrap_or_default();
+
+            out.push(BridgeScCandidate {
+                track_id: tid.to_string(),
+                title,
+                artist,
+                duration_secs,
+                thumbnail_url: thumb,
+            });
+        }
+        out
+    }
+
+    async fn resolve_soundcloud_bridge_stream(
+        &self,
+        sc_track_id: &str,
+        cache_key: &str,
+        match_ms: u64,
+    ) -> Result<ResolvedBridgeStream, String> {
+        let t_res = Instant::now();
+        let cid = self
+            .ensure_anon_soundcloud_client_id()
+            .await
+            .ok_or_else(|| "SoundCloud client_id unavailable".to_string())?;
+        let track_url =
+            format!("https://api-v2.soundcloud.com/tracks/{sc_track_id}?client_id={cid}");
+        let resp = self
+            .http
+            .get(&track_url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|e| format!("SoundCloud track lookup err: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("SoundCloud track HTTP {}", resp.status()));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("SoundCloud track JSON err: {e}"))?;
+
+        let (is_snip, tc_opt, badge) = select_stream_from_track_json(&val, false)?;
+        if is_snip {
+            return Err("TRACK_UNAVAILABLE".to_string());
+        }
+        let tc = tc_opt.ok_or_else(|| "SoundCloud stream missing transcoding".to_string())?;
+        let sep = if tc.url.contains('?') { '&' } else { '?' };
+        let signed_endpoint = format!("{}{sep}client_id={cid}", tc.url);
+        let sign_val: Value = self
+            .http
+            .get(&signed_endpoint)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|e| format!("SoundCloud stream URL err: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("SoundCloud stream JSON err: {e}"))?;
+        let media_url = sign_val
+            .get("url")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| "SoundCloud signed URL missing".to_string())?;
+
+        if tc.protocol == "progressive" {
+            let resolve_ms = t_res.elapsed().as_millis() as u64;
+            return Ok(ResolvedBridgeStream::RemoteUrl {
+                url: media_url,
+                mime_type: if tc.mime_type.trim().is_empty() {
+                    "audio/mpeg".to_string()
+                } else {
+                    tc.mime_type
+                },
+                content_length: None,
+                bitrate: if badge.contains("256") { 256_000 } else { 128_000 },
+                expires_at: unix_timestamp_secs() + 900,
+                user_agent: WEB_REMIX_USER_AGENT.to_string(),
+                extra_headers: HashMap::new(),
+                quality_badge: badge,
+                video_id: sc_track_id.to_string(),
+                source_label: "soundcloud_bridge".to_string(),
+                match_ms,
+                resolve_ms,
+            });
+        }
+
+        // HLS: fetch segments & cache immediately as AudioCache LocalFile for instant seeking
+        let playlist_text = self
+            .http
+            .get(&media_url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|e| format!("SoundCloud HLS err: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("SoundCloud HLS text err: {e}"))?;
+        let base = Url::parse(&media_url).map_err(|e| e.to_string())?;
+        let mut seg_urls = Vec::new();
+        for line in playlist_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(u) = base.join(trimmed) {
+                seg_urls.push(u.to_string());
+            }
+        }
+        if seg_urls.is_empty() {
+            return Err("Empty SoundCloud HLS segments".to_string());
+        }
+        let chunks: Vec<Result<Bytes, String>> = futures_util::stream::iter(seg_urls.into_iter())
+            .map(|u| {
+                let c = self.http.clone();
+                async move {
+                    let r = c.get(&u).send().await.map_err(|e| e.to_string())?;
+                    r.bytes().await.map_err(|e| e.to_string())
                 }
-                let title = v
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let channel = v
-                    .get("channel")
-                    .or_else(|| v.get("uploader"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let duration_secs = v.get("duration").and_then(Value::as_f64).map(|d| d.round() as u64);
-                Some(BridgeCandidate {
-                    video_id,
-                    title,
-                    channel,
-                    duration_secs,
-                })
             })
+            .buffered(5)
             .collect()
+            .await;
+
+        let mut raw = Vec::new();
+        for ch in chunks {
+            raw.extend_from_slice(&ch?);
+        }
+        if raw.is_empty() {
+            return Err("Empty SoundCloud HLS audio".to_string());
+        }
+        let mime = if tc.mime_type.contains("mp4") {
+            "audio/mp4"
+        } else {
+            "audio/ogg"
+        };
+        let part_p = self.cache.part_path(cache_key);
+        if let Ok(mut f) = tokio::fs::File::create(&part_p).await {
+            if f.write_all(&raw).await.is_ok() && f.flush().await.is_ok() {
+                drop(f);
+                let _ = self.cache.commit_part(cache_key, &part_p, mime).await;
+                let resolve_ms = t_res.elapsed().as_millis() as u64;
+                return Ok(ResolvedBridgeStream::LocalFile {
+                    path: self.cache.audio_path(cache_key),
+                    mime_type: mime.to_string(),
+                    quality_badge: badge,
+                    video_id: sc_track_id.to_string(),
+                    source_label: "soundcloud_bridge".to_string(),
+                    match_ms,
+                    resolve_ms,
+                });
+            }
+        }
+        Err("Failed saving SoundCloud HLS cache".to_string())
     }
 
     /// Resolves playable audio for a provider track through the isolated anonymous bridge.
-    /// Priority: AudioCache (by `{provider}_{track_id}`) -> URL cache -> Level 1 anonymous HTTP -> Level 2 `yt-dlp.exe`.
+    /// Priority: AudioCache (by `{provider}_{track_id}`) -> match (pinned or 4-pass) -> stream resolution.
     pub async fn resolve_audio_for_query(
         &self,
         query: &BridgeTrackQuery,
@@ -711,10 +1191,24 @@ impl AnonymousAudioBridge {
         }
 
         let t_match = Instant::now();
-        let video_id = self.match_track(query).await?;
+        let matched = self.match_track(query).await?;
         let match_ms = t_match.elapsed().as_millis() as u64;
-        self.resolve_video_audio_locked(&video_id, &cache_key, false, allow_pipe, match_ms)
-            .await
+        match matched.source {
+            MatchSourceKind::SoundCloud => {
+                self.resolve_soundcloud_bridge_stream(&matched.resolved_id, &cache_key, match_ms)
+                    .await
+            }
+            MatchSourceKind::YouTube => {
+                self.resolve_video_audio_locked(
+                    &matched.resolved_id,
+                    &cache_key,
+                    false,
+                    allow_pipe,
+                    match_ms,
+                )
+                .await
+            }
+        }
     }
 
     /// Resolves playable audio for a known YouTube video ID without using user Google cookies.
@@ -829,10 +1323,34 @@ impl AnonymousAudioBridge {
             return None;
         }
 
-        let visitor_data = self.get_visitor_data().await;
+        let po_pair = self.potoken.get_tokens_for_video(Some(video_id)).await;
+        let visitor_data = match po_pair.as_ref() {
+            Some(p) => Some(p.visitor_data.clone()),
+            None => self.get_visitor_data().await,
+        };
+        let active_po_token = po_pair
+            .as_ref()
+            .and_then(|p| p.content_po_token.clone().or_else(|| Some(p.session_po_token.clone())));
         let sts = self.cipher.get_signature_timestamp(&self.http).await.ok();
+        let cpn = generate_cpn_16();
 
         let clients: &[(&str, &str, &str, &str, &str, Option<u64>)] = &[
+            (
+                "TVHTML5",
+                "7.20241127.10.00",
+                "7",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                sts,
+            ),
+            (
+                "WEB_REMIX",
+                "1.20241127.01.00",
+                "67",
+                WEB_REMIX_USER_AGENT,
+                "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+                sts,
+            ),
             (
                 "ANDROID_VR",
                 "1.56.21",
@@ -865,14 +1383,6 @@ impl AnonymousAudioBridge {
                 "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
                 None,
             ),
-            (
-                "WEB_REMIX",
-                "1.20241127.01.00",
-                "67",
-                WEB_REMIX_USER_AGENT,
-                "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
-                sts,
-            ),
         ];
 
         let mut mobile_login_required_hits = 0usize;
@@ -886,7 +1396,9 @@ impl AnonymousAudioBridge {
                 "hl": "en",
                 "gl": "US"
             });
-            if *client_name == "IOS" || *client_name == "IOS_MUSIC" {
+            if *client_name == "TVHTML5" {
+                client_obj["clientScreen"] = json!("EMBED");
+            } else if *client_name == "IOS" || *client_name == "IOS_MUSIC" {
                 client_obj["deviceMake"] = json!("Apple");
                 client_obj["deviceModel"] = json!("iPhone16,2");
                 client_obj["osName"] = json!("iPhone");
@@ -912,9 +1424,15 @@ impl AnonymousAudioBridge {
                     "user": { "lockedSafetyMode": false }
                 },
                 "videoId": video_id,
+                "cpn": cpn,
                 "contentCheckOk": true,
                 "racyCheckOk": true
             });
+            if *client_name == "TVHTML5" || *client_name == "WEB_REMIX" {
+                if let Some(ref pot) = active_po_token {
+                    body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
+                }
+            }
             if let Some(s) = client_sts {
                 body["playbackContext"] = json!({
                     "contentPlaybackContext": { "signatureTimestamp": s }
@@ -1002,7 +1520,7 @@ impl AnonymousAudioBridge {
                 continue;
             };
 
-            let final_url = if let Some(direct) = fmt.get("url").and_then(Value::as_str) {
+            let mut final_url = if let Some(direct) = fmt.get("url").and_then(Value::as_str) {
                 match self.cipher.decipher_direct_url(&self.http, direct).await {
                     Ok(u) => u,
                     Err(e) => {
@@ -1026,11 +1544,25 @@ impl AnonymousAudioBridge {
                 continue;
             };
 
+            if *client_name == "TVHTML5" || *client_name == "WEB_REMIX" {
+                if let Some(ref pot) = active_po_token {
+                    if !final_url.contains("pot=") {
+                        if let Ok(mut parsed) = Url::parse(&final_url) {
+                            parsed.query_pairs_mut().append_pair("pot", pot);
+                            final_url = parsed.to_string();
+                        }
+                    }
+                }
+            }
+
             let mut probe_headers = HashMap::new();
             probe_headers.insert("User-Agent".to_string(), (*ua).to_string());
             if *client_name == "WEB_REMIX" {
                 probe_headers.insert("Origin".to_string(), "https://music.youtube.com".to_string());
                 probe_headers.insert("Referer".to_string(), "https://music.youtube.com/".to_string());
+            } else if *client_name == "TVHTML5" {
+                probe_headers.insert("Origin".to_string(), "https://www.youtube.com".to_string());
+                probe_headers.insert("Referer".to_string(), "https://www.youtube.com/".to_string());
             }
 
             let (probe_ok, probed_total_len) =
@@ -1041,9 +1573,6 @@ impl AnonymousAudioBridge {
                     &format!("Level 1 strict 2.5s probe failed ({client_name}) for {video_id}"),
                 );
                 self.trip_client_breaker(client_name, "probe_failed");
-                if *client_name == "WEB_REMIX" {
-                    return None;
-                }
                 continue;
             }
 
@@ -1070,6 +1599,13 @@ impl AnonymousAudioBridge {
             let expires_at = extract_expire_param(&final_url)
                 .unwrap_or_else(|| unix_timestamp_secs() + URL_CACHE_DEFAULT_TTL_SECS);
             let quality_badge = quality_badge_for_itag_or_bitrate(itag, bitrate, &mime_type);
+            let source_label = if *client_name == "TVHTML5" {
+                "potoken_tv"
+            } else if *client_name == "WEB_REMIX" {
+                "potoken_webremix"
+            } else {
+                "bridge_l1"
+            };
 
             log_internal(
                 "bridge",
@@ -1085,7 +1621,7 @@ impl AnonymousAudioBridge {
                 user_agent: (*ua).to_string(),
                 extra_headers: probe_headers,
                 quality_badge,
-                source_label: "bridge_l1".to_string(),
+                source_label: source_label.to_string(),
             });
         }
 
@@ -1198,7 +1734,93 @@ impl AnonymousAudioBridge {
     }
 
     /// Level 2: Anti-block fallback using `yt-dlp.exe`.
-    /// Level 2A extracts URL + `http_headers` (-j); if CDN rejects `reqwest`, streams progressively via stdout pipe (2C) or disk cache (2B).
+    /// Resolves up to 3 uncached track URLs in a SINGLE `yt-dlp.exe -j` invocation during background prefetch
+    /// so Windows Defender / PyInstaller startup runs only once.
+    pub async fn resolve_ytdlp_batch_urls(&self, video_ids: &[String]) -> usize {
+        let now = unix_timestamp_secs();
+        let uncached: Vec<String> = {
+            let guard = self.url_cache.read().await;
+            video_ids
+                .iter()
+                .filter(|vid| {
+                    !vid.trim().is_empty()
+                        && guard.get(vid.as_str()).is_none_or(|c| c.expires_at <= now + 120)
+                })
+                .take(3)
+                .cloned()
+                .collect()
+        };
+        if uncached.is_empty() {
+            return 0;
+        }
+        let Ok(bin) = ensure_ytdlp_binary(&self.http).await else {
+            return 0;
+        };
+        let mut cmd = Command::new(&bin);
+        configure_hidden(&mut cmd);
+        cmd.kill_on_drop(true);
+        let mut args = build_ytdlp_fast_args(true);
+        args.push("-f".to_string());
+        args.push("bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio".to_string());
+        for vid in &uncached {
+            args.push(format!("https://music.youtube.com/watch?v={vid}"));
+        }
+        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::null());
+
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await else {
+            return 0;
+        };
+
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut resolved_count = 0usize;
+        let mut cache_w = self.url_cache.write().await;
+        for line in txt.lines() {
+            let Ok(info) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(vid) = info.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            let Some(direct_url) = info.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let extra_headers = extract_ytdlp_http_headers(&info);
+            let ua = extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| WEB_REMIX_USER_AGENT.to_string());
+            let ext = info.get("ext").and_then(Value::as_str).unwrap_or("webm");
+            let mime_type = mime_for_ext(ext).to_string();
+            let abr = info.get("abr").and_then(Value::as_f64).unwrap_or(160.0);
+            let bitrate = ((abr * 1000.0).round() as u64).max(96_000);
+            let content_length = info.get("filesize").and_then(Value::as_u64);
+            let expires_at = extract_expire_param(direct_url)
+                .unwrap_or_else(|| unix_timestamp_secs() + URL_CACHE_DEFAULT_TTL_SECS);
+            let codec_label = if mime_type.contains("mp4") { "AAC" } else { "OPUS" };
+            let badge = format!("{}K {codec_label}", (bitrate / 1000).max(96));
+
+            cache_w.insert(
+                vid.to_string(),
+                CachedBridgeStream {
+                    url: direct_url.to_string(),
+                    mime_type,
+                    content_length,
+                    bitrate,
+                    expires_at,
+                    user_agent: ua,
+                    extra_headers,
+                    quality_badge: badge,
+                    source_label: "bridge_ytdlp".to_string(),
+                },
+            );
+            resolved_count += 1;
+        }
+        resolved_count
+    }
+
+    /// Level 2: Anti-block emergency/offline fallback using `yt-dlp.exe`.
+    /// Uses `kill_on_drop(true)` + cooperative generation cancellation so superseded processes terminate immediately.
     async fn resolve_level2_ytdlp(
         &self,
         video_id: &str,
@@ -1207,25 +1829,27 @@ impl AnonymousAudioBridge {
         match_ms: u64,
         t_resolve: Instant,
     ) -> Result<ResolvedBridgeStream, String> {
+        let active_gen = self.current_stream_gen();
+        let mut cancel_rx = self.subscribe_stream_gen();
         let bin = ensure_ytdlp_binary(&self.http).await?;
         let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
 
-        // Attempt 2A: dump JSON format info & exact http_headers for direct reqwest Range streaming (~2s)
+        // Attempt 2A: dump JSON format info & exact http_headers (-j) for direct reqwest Range streaming
         let mut info_cmd = Command::new(&bin);
         configure_hidden(&mut info_cmd);
+        info_cmd.kill_on_drop(true);
+        let mut info_args = build_ytdlp_fast_args(true);
+        info_args.extend([
+            "-f".to_string(),
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio".to_string(),
+            watch_url.clone(),
+        ]);
         info_cmd
-            .args([
-                "-j",
-                "--no-playlist",
-                "--no-warnings",
-                "-f",
-                "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-                &watch_url,
-            ])
+            .args(&info_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), info_cmd.output()).await {
+        if let Ok(out) = run_cancellable_ytdlp(&mut info_cmd, Duration::from_secs(12), &mut cancel_rx, active_gen).await {
             if out.status.success() {
                 if let Ok(info) = serde_json::from_slice::<Value>(&out.stdout) {
                     if let Some(direct_url) = info.get("url").and_then(Value::as_str) {
@@ -1289,14 +1913,22 @@ impl AnonymousAudioBridge {
             }
         }
 
+        if *cancel_rx.borrow() != active_gen {
+            return Err("STREAM_CANCELLED".to_string());
+        }
+
         // Attempt 2C: If streaming from start, spawn yt-dlp stdout pipe + tee to AudioCache immediately upon first 64 KB
         if allow_pipe {
             if let Ok(piped) = self
-                .start_ytdlp_pipe_stream(&bin, &watch_url, video_id, cache_key, match_ms, t_resolve)
+                .start_ytdlp_pipe_stream(&bin, &watch_url, video_id, cache_key, match_ms, t_resolve, active_gen)
                 .await
             {
                 return Ok(piped);
             }
+        }
+
+        if *cancel_rx.borrow() != active_gen {
+            return Err("STREAM_CANCELLED".to_string());
         }
 
         // Attempt 2B: Materialize audio directly to AudioCache `.part` -> `.audio`
@@ -1307,26 +1939,29 @@ impl AnonymousAudioBridge {
 
         let mut dl_cmd = Command::new(&bin);
         configure_hidden(&mut dl_cmd);
+        dl_cmd.kill_on_drop(true);
+        let mut dl_args = build_ytdlp_fast_args(false);
+        dl_args.extend([
+            "-f".to_string(),
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio".to_string(),
+            "--no-part".to_string(),
+            "--print".to_string(),
+            "after_move:%(ext)s|%(abr)s".to_string(),
+            "-o".to_string(),
+            part_path.to_string_lossy().to_string(),
+            watch_url.clone(),
+        ]);
         dl_cmd
-            .args([
-                "-f",
-                "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-                "--no-playlist",
-                "--no-part",
-                "--no-warnings",
-                "--print",
-                "after_move:%(ext)s|%(abr)s",
-                "-o",
-                &part_path.to_string_lossy(),
-                &watch_url,
-            ])
+            .args(&dl_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let out = tokio::time::timeout(Duration::from_secs(45), dl_cmd.output())
+        let out = run_cancellable_ytdlp(&mut dl_cmd, Duration::from_secs(45), &mut cancel_rx, active_gen)
             .await
-            .map_err(|_| format!("yt-dlp tiempo de espera agotado para {video_id}"))?
-            .map_err(|e| format!("No se pudo ejecutar yt-dlp: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&part_path);
+                e
+            })?;
 
         if !out.status.success() {
             let err_msg = String::from_utf8_lossy(&out.stderr);
@@ -1389,21 +2024,24 @@ impl AnonymousAudioBridge {
         cache_key: &str,
         match_ms: u64,
         t_resolve: Instant,
+        active_gen: u64,
     ) -> Result<ResolvedBridgeStream, String> {
+        let mut cancel_rx = self.subscribe_stream_gen();
         let mut cmd = Command::new(bin);
         configure_hidden(&mut cmd);
-        cmd.args([
-            "-f",
-            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-            "--no-playlist",
-            "--no-part",
-            "--no-warnings",
-            "-o",
-            "-",
-            watch_url,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        cmd.kill_on_drop(true);
+        let mut pipe_args = build_ytdlp_fast_args(false);
+        pipe_args.extend([
+            "-f".to_string(),
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio".to_string(),
+            "--no-part".to_string(),
+            "-o".to_string(),
+            "-".to_string(),
+            watch_url.to_string(),
+        ]);
+        cmd.args(&pipe_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
 
         let mut child = cmd
             .spawn()
@@ -1417,16 +2055,26 @@ impl AnonymousAudioBridge {
         let mut initial_buf = Vec::with_capacity(PIPE_FIRST_CHUNK_MIN_BYTES);
         let mut tmp = vec![0u8; 16 * 1024];
         while initial_buf.len() < PIPE_FIRST_CHUNK_MIN_BYTES {
-            match tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut tmp)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => initial_buf.extend_from_slice(&tmp[..n]),
-                Ok(Err(e)) => {
-                    let _ = child.kill().await;
-                    return Err(format!("yt-dlp pipe initial read error: {e}"));
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() != active_gen {
+                        let _ = child.kill().await;
+                        return Err("STREAM_CANCELLED".to_string());
+                    }
                 }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    return Err("yt-dlp pipe first-chunk timeout".to_string());
+                read_res = tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut tmp)) => {
+                    match read_res {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => initial_buf.extend_from_slice(&tmp[..n]),
+                        Ok(Err(e)) => {
+                            let _ = child.kill().await;
+                            return Err(format!("yt-dlp pipe initial read error: {e}"));
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            return Err("yt-dlp pipe first-chunk timeout".to_string());
+                        }
+                    }
                 }
             }
         }
@@ -1558,101 +2206,120 @@ pub fn clean_bridge_artist(raw: &str) -> String {
     clean_artist_name(raw)
 }
 
-/// Pure precision scoring for `AnonymousAudioBridge` candidates.
-/// Preserves intentional variants (Remix/Live/etc.) when present in `query.title` and strongly penalizes noise otherwise.
+/// Pure precision scoring wrapper delegating to `matcher::score_candidate`.
 pub fn score_bridge_candidate(query: &BridgeTrackQuery, candidate: &BridgeCandidate) -> i32 {
-    let mut score: i32 = 0;
-    let orig_title_l = query.title.to_ascii_lowercase();
-    let orig_album_l = query
-        .album
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let orig_context = format!("{orig_title_l} {orig_album_l}");
-
-    let cand_title_l = candidate.title.to_ascii_lowercase();
-    let cand_channel_l = candidate.channel.to_ascii_lowercase();
-
-    // 1. Duration match bonus / mismatch penalty
-    if let (Some(target), Some(actual)) = (query.duration_secs, candidate.duration_secs) {
-        let diff = target.abs_diff(actual);
-        if diff <= 3 {
-            score += 60;
-        } else if diff <= 6 {
-            score += 30;
-        } else if diff <= 12 {
-            score += 10;
-        } else if diff > 35 {
-            score -= 45;
-        }
-    }
-
-    // 2. Normalized title and artist similarity
-    let norm_q_title = normalize_words(&clean_bridge_title(&query.title));
-    let norm_c_title = normalize_words(&clean_bridge_title(&candidate.title));
-
-    if !norm_q_title.is_empty() && norm_c_title == norm_q_title {
-        score += 45;
-    } else if !norm_q_title.is_empty()
-        && (norm_c_title.contains(&norm_q_title) || norm_q_title.contains(&norm_c_title))
-    {
-        score += 25;
-    } else {
-        let q_tokens: HashSet<&str> = norm_q_title.split_whitespace().collect();
-        let c_tokens: HashSet<&str> = norm_c_title.split_whitespace().collect();
-        let overlap = q_tokens.intersection(&c_tokens).count() as i32;
-        score += (overlap * 8).min(30);
-    }
-
-    let primary_artist = clean_bridge_artist(&query.artist);
-    let norm_artist = normalize_words(&primary_artist);
-    let norm_channel = normalize_words(&candidate.channel);
-    if !norm_artist.is_empty() {
-        if norm_channel.contains(&norm_artist) {
-            score += 25;
-        } else if norm_c_title.contains(&norm_artist) {
-            score += 15;
-        }
-    }
-
-    // 3. Official channel / `- Topic` bonus
-    if cand_channel_l.ends_with(" - topic")
-        || cand_channel_l.contains("vevo")
-        || cand_channel_l.contains("official")
-    {
-        score += 25;
-    }
-    if cand_title_l.contains("official audio") || cand_title_l.contains("audio oficial") {
-        score += 10;
-    }
-
-    // 4. Negative noise penalties (only applied if NOT requested by original track title/album)
-    for kw in NEGATIVE_KEYWORDS {
-        if cand_title_l.contains(kw) && !orig_context.contains(kw) {
-            score -= 70;
-        }
-    }
-
-    // Additional guard for `- Live` / `en vivo` if user asked for studio version
-    if (cand_title_l.contains("(live") || cand_title_l.contains("[live"))
-        && !orig_context.contains("live")
-        && !orig_context.contains("vivo")
-    {
-        score -= 70;
-    }
-
-    score
+    let profile = QueryProfile::new(
+        &query.title,
+        &query.artist,
+        query.album.as_deref(),
+        query.duration_secs,
+    );
+    let cand = CandidateInput {
+        source: MatchSourceKind::YouTube,
+        resolved_id: candidate.video_id.clone(),
+        title: candidate.title.clone(),
+        artist_or_channel: candidate.channel.clone(),
+        duration_secs: candidate.duration_secs,
+        thumbnail_url: candidate.thumbnail_url.clone(),
+        isrc_matched: false,
+    };
+    score_candidate(&profile, &cand)
 }
 
-fn normalize_words(input: &str) -> String {
-    input
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn generate_cpn_16() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    let mut out = String::with_capacity(16);
+    while out.len() < 16 {
+        let n = RandomState::new().build_hasher().finish();
+        for shift in (0..64).step_by(8) {
+            if out.len() >= 16 {
+                break;
+            }
+            let idx = ((n >> shift) as usize) % CHARS.len();
+            out.push(CHARS[idx] as char);
+        }
+    }
+    out
+}
+
+fn build_ytdlp_fast_args(dump_json: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if dump_json {
+        args.push("-j".to_string());
+    }
+    args.extend([
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--no-check-certificates".to_string(),
+        "--socket-timeout".to_string(),
+        "6".to_string(),
+        "--extractor-retries".to_string(),
+        "1".to_string(),
+        "--retries".to_string(),
+        "1".to_string(),
+    ]);
+    if let Ok(cache_p) = ytdlp_cache_dir() {
+        args.push("--cache-dir".to_string());
+        args.push(cache_p.to_string_lossy().to_string());
+    }
+    args
+}
+
+async fn run_cancellable_ytdlp(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<u64>,
+    expected_gen: u64,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let read_out = async {
+        let mut obuf = Vec::new();
+        if let Some(ref mut r) = stdout {
+            let _ = r.read_to_end(&mut obuf).await;
+        }
+        obuf
+    };
+    let read_err = async {
+        let mut ebuf = Vec::new();
+        if let Some(ref mut r) = stderr {
+            let _ = r.read_to_end(&mut ebuf).await;
+        }
+        ebuf
+    };
+
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() != expected_gen {
+                let _ = child.kill().await;
+                return Err("STREAM_CANCELLED".to_string());
+            }
+            Err("STREAM_CANCELLED".to_string())
+        }
+        res = tokio::time::timeout(timeout, async {
+            let (out_bytes, err_bytes) = tokio::join!(read_out, read_err);
+            let status = child.wait().await?;
+            Ok::<std::process::Output, std::io::Error>(std::process::Output {
+                status,
+                stdout: out_bytes,
+                stderr: err_bytes,
+            })
+        }) => {
+            match res {
+                Ok(Ok(o)) => Ok(o),
+                Ok(Err(e)) => Err(format!("yt-dlp execution error: {e}")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err("yt-dlp timeout".to_string())
+                }
+            }
+        }
+    }
 }
 
 fn extract_visitor_data_from_text(text: &str) -> Option<String> {
@@ -1764,6 +2431,7 @@ fn collect_ytm_search_candidates(val: &Value, out: &mut Vec<BridgeCandidate>) {
                             title,
                             channel,
                             duration_secs,
+                            thumbnail_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
                         });
                     }
                 }
@@ -1803,6 +2471,7 @@ fn collect_yt_video_renderers(val: &Value, out: &mut Vec<BridgeCandidate>) {
                             title,
                             channel,
                             duration_secs,
+                            thumbnail_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
                         });
                     }
                 }
@@ -1842,24 +2511,28 @@ mod tests {
             title: "Blinding Lights".to_string(),
             channel: "The Weeknd - Topic".to_string(),
             duration_secs: Some(200),
+            thumbnail_url: String::new(),
         };
         let remix = BridgeCandidate {
             video_id: "remix1".to_string(),
             title: "Blinding Lights (Remix)".to_string(),
             channel: "Random DJ".to_string(),
             duration_secs: Some(201),
+            thumbnail_url: String::new(),
         };
         let slowed = BridgeCandidate {
             video_id: "slowed1".to_string(),
             title: "Blinding Lights (Slowed + Reverb)".to_string(),
             channel: "Aesthetic Sounds".to_string(),
             duration_secs: Some(230),
+            thumbnail_url: String::new(),
         };
         let karaoke = BridgeCandidate {
             video_id: "kara1".to_string(),
             title: "Blinding Lights Karaoke Instrumental".to_string(),
             channel: "Karaoke Channel".to_string(),
             duration_secs: Some(200),
+            thumbnail_url: String::new(),
         };
 
         let s_off = score_bridge_candidate(&base_query, &official);
@@ -1883,6 +2556,7 @@ mod tests {
             title: "Pepas (Remix)".to_string(),
             channel: "Farruko - Topic".to_string(),
             duration_secs: Some(287),
+            thumbnail_url: String::new(),
         };
         assert!(score_bridge_candidate(&remix_query, &remix_cand) > 100);
     }
@@ -1932,7 +2606,7 @@ mod tests {
         let cache = AudioCache::new(cfg);
         let bridge = AnonymousAudioBridge::new(cache);
 
-        for c in ["ANDROID_VR", "IOS", "IOS_MUSIC", "ANDROID_MUSIC"] {
+        for c in ["TVHTML5", "ANDROID_VR", "IOS", "IOS_MUSIC", "ANDROID_MUSIC"] {
             bridge.trip_client_breaker(c, "LOGIN_REQUIRED");
             assert!(bridge.is_client_breaker_open(c));
         }
@@ -1947,7 +2621,7 @@ mod tests {
         assert!(bridge.is_level1_circuit_open());
 
         bridge.reset_level1_circuit_breaker();
-        assert!(!bridge.is_client_breaker_open("ANDROID_VR"));
+        assert!(!bridge.is_client_breaker_open("TVHTML5"));
         assert!(!bridge.is_level1_circuit_open());
     }
 
@@ -1968,5 +2642,114 @@ mod tests {
 
         let fallback = extract_ytdlp_http_headers(&json!({}));
         assert!(fallback.contains_key("User-Agent"));
+    }
+
+    #[tokio::test]
+    async fn negative_cache_blocks_for_one_hour_and_clears_on_override() {
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let cache = AudioCache::new(cfg);
+        let bridge = AnonymousAudioBridge::new(cache);
+
+        assert!(!bridge.is_negative_cached(ProviderKind::Spotify, "missing_track").await);
+        bridge.mark_negative_cache(ProviderKind::Spotify, "missing_track").await;
+        assert!(bridge.is_negative_cached(ProviderKind::Spotify, "missing_track").await);
+
+        let q = BridgeTrackQuery {
+            provider: ProviderKind::Spotify,
+            track_id: "missing_track".to_string(),
+            title: "Missing".to_string(),
+            artist: "Nobody".to_string(),
+            album: None,
+            duration_secs: Some(120),
+            isrc: None,
+        };
+        let t0 = Instant::now();
+        let err = bridge.match_track(&q).await.unwrap_err();
+        assert_eq!(err, "TRACK_UNAVAILABLE");
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let ov = AudioVersionCandidate {
+            source: MatchSourceKind::YouTube,
+            resolved_id: "dQw4w9WgXcQ".to_string(),
+            title: "Pinned Track".to_string(),
+            artist: "Artist".to_string(),
+            duration_secs: Some(120),
+            thumbnail_url: String::new(),
+        };
+        bridge.set_audio_match_override(&q, &ov).await.unwrap();
+        assert!(!bridge.is_negative_cached(ProviderKind::Spotify, "missing_track").await);
+        let resolved = bridge.match_track(&q).await.unwrap();
+        assert_eq!(resolved.resolved_id, "dQw4w9WgXcQ");
+        assert!(resolved.pinned_by_user);
+    }
+
+    #[test]
+    fn soundcloud_snip_candidates_are_excluded_for_pass4() {
+        let snip_track = json!({
+            "id": 999111,
+            "title": "Unreleased Snip",
+            "policy": "SNIP",
+            "duration": 30000,
+            "full_duration": 180000,
+            "media": {
+                "transcodings": [{
+                    "url": "https://api-v2.soundcloud.com/media/preview/stream",
+                    "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                }]
+            }
+        });
+        let full_track = json!({
+            "id": 888222,
+            "title": "Full Indie Track",
+            "policy": "ALLOW",
+            "duration": 190000,
+            "full_duration": 190000,
+            "media": {
+                "transcodings": [{
+                    "url": "https://api-v2.soundcloud.com/media/full/stream",
+                    "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                }]
+            }
+        });
+        let tc_snip = parse_transcodings(&snip_track);
+        let tc_full = parse_transcodings(&full_track);
+        assert!(is_track_snipped(&snip_track, &tc_snip, false));
+        assert!(!is_track_snipped(&full_track, &tc_full, false));
+    }
+
+    #[tokio::test]
+    async fn stream_generation_cancellation_aborts_superseded_command_and_kills_on_drop() {
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let cache = AudioCache::new(cfg);
+        let bridge = AnonymousAudioBridge::new(cache);
+
+        let gen1 = bridge.begin_active_stream();
+        let mut rx = bridge.subscribe_stream_gen();
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            configure_hidden(&mut c);
+            c.args(["/C", "ping -n 20 127.0.0.1 >nul"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("20");
+            c
+        };
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let b_clone = bridge.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            b_clone.begin_active_stream();
+        });
+
+        let t0 = Instant::now();
+        let res = run_cancellable_ytdlp(&mut cmd, Duration::from_secs(10), &mut rx, gen1).await;
+        assert_eq!(res.unwrap_err(), "STREAM_CANCELLED");
+        assert!(t0.elapsed() < Duration::from_secs(2), "Must kill superseded child immediately");
     }
 }

@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, Check, Clock3, Pause, Play, Shuffle, X } from "lucide-react";
+import { ArrowDownToLine, Check, Clock3, Pause, Pencil, Play, Shuffle, X } from "lucide-react";
 import { MotionStaggerItem } from "../components/MotionStagger";
 import { TrackCover } from "../components/TrackCover";
 import { TrackRow } from "../components/TrackRow";
 import { extractAccentColor } from "../lib/colorExtractor";
 import { api } from "../lib/tauri";
+import { useLibraryStore } from "../store/useLibraryStore";
 import { useOfflineStore } from "../store/useOfflineStore";
 import { usePlayerStore } from "../store/usePlayerStore";
 import { useUiStore } from "../store/useUiStore";
 import type { Album, Playlist, Track } from "../types/music";
+
+const EMPTY_IDS: string[] = [];
 
 interface PlaylistViewProps {
   mode: "playlist" | "album";
@@ -25,7 +28,16 @@ export function PlaylistView({ mode, id, initialTitle }: PlaylistViewProps) {
   const [headerAccent, setHeaderAccent] = useState("var(--accent)");
 
   const { playTrack } = usePlayerStore();
-  const { navigate } = useUiStore();
+  const { navigate, openEditPlaylistModal } = useUiStore();
+  const activeProvider = useLibraryStore((s) => s.activeProvider);
+  const isPlaylistEditable = useLibraryStore((s) => s.isPlaylistEditable);
+  const cleanId = id.replace(/^spotify:playlist:/, "");
+  const playlistVersion = useLibraryStore(
+    (s) => s.playlistVersions[cleanId] ?? s.playlistVersions[id] ?? 0,
+  );
+  const optimisticRemoved = useLibraryStore(
+    (s) => s.optimisticRemovedByPlaylist[cleanId] ?? EMPTY_IDS,
+  );
   const {
     downloadedIds,
     activeDownloads,
@@ -68,12 +80,18 @@ export function PlaylistView({ mode, id, initialTitle }: PlaylistViewProps) {
     return () => {
       active = false;
     };
-  }, [mode, id]);
+  }, [mode, id, playlistVersion]);
 
   const title = mode === "album" ? album?.title : playlist?.title;
   const cover = mode === "album" ? album?.thumbnailUrl : playlist?.thumbnailUrl;
   const description = mode === "album" ? album?.description : playlist?.description;
-  const tracks: Track[] = mode === "album" ? album?.tracks ?? [] : playlist?.tracks ?? [];
+  const rawTracks: Track[] = mode === "album" ? album?.tracks ?? [] : playlist?.tracks ?? [];
+  const tracks: Track[] =
+    mode === "playlist" && optimisticRemoved.length > 0
+      ? rawTracks.filter((t) => !optimisticRemoved.includes(t.id))
+      : rawTracks;
+  const canEditThisPlaylist =
+    mode === "playlist" && activeProvider === "spotify" && isPlaylistEditable(id);
   const durationText = mode === "album" ? album?.durationText : playlist?.durationText;
   const audioPlaylistId = mode === "album" ? album?.audioPlaylistId : playlist?.id;
 
@@ -152,9 +170,23 @@ export function PlaylistView({ mode, id, initialTitle }: PlaylistViewProps) {
           <div className="text-[11px] font-semibold uppercase tracking-widest text-[var(--accent-text)]">
             {mode === "album" ? "Álbum" : "Playlist"}
           </div>
-          <h1 className="text-3xl lg:text-4xl font-bold tracking-tight text-white break-words">
-            {title ?? initialTitle}
-          </h1>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h1 className="text-3xl lg:text-4xl font-bold tracking-tight text-white break-words">
+              {title ?? initialTitle}
+            </h1>
+            {canEditThisPlaylist && playlist && (
+              <button
+                type="button"
+                onClick={() =>
+                  openEditPlaylistModal(id, playlist.title, playlist.description ?? "")
+                }
+                title="Editar detalles de la playlist"
+                className="p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-zinc-300 hover:text-white transition-colors"
+              >
+                <Pencil className="w-4 h-4" />
+              </button>
+            )}
+          </div>
 
           {description && (
             <p className="text-xs text-zinc-300/85 line-clamp-2 max-w-2xl">

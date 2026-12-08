@@ -2,11 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowDownToLine,
+  AudioLines,
+  ChevronRight,
   Disc,
   Heart,
   Link2,
+  ListMusic,
   ListPlus,
   Play,
+  Plus,
   Radio,
   Shuffle,
   ThumbsDown,
@@ -91,6 +95,8 @@ export function ContextMenu() {
   const closeContextMenu = useUiStore((s) => s.closeContextMenu);
   const navigate = useUiStore((s) => s.navigate);
   const showToast = useUiStore((s) => s.showToast);
+  const openCreatePlaylistModal = useUiStore((s) => s.openCreatePlaylistModal);
+  const openAudioVersionModal = useUiStore((s) => s.openAudioVersionModal);
 
   const playTrack = usePlayerStore((s) => s.playTrack);
   const playNextInQueue = usePlayerStore((s) => s.playNextInQueue);
@@ -99,6 +105,10 @@ export function ContextMenu() {
   const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
 
   const activeProvider = useLibraryStore((s) => s.activeProvider);
+  const library = useLibraryStore((s) => s.library);
+  const isPlaylistEditable = useLibraryStore((s) => s.isPlaylistEditable);
+  const addTracksToPlaylist = useLibraryStore((s) => s.addTracksToPlaylist);
+  const removeTracksFromPlaylist = useLibraryStore((s) => s.removeTracksFromPlaylist);
   const isTrackLiked = useLibraryStore((s) => s.isTrackLiked);
   const toggleLike = useLibraryStore((s) => s.toggleLike);
   const removeTrackFromHome = useLibraryStore((s) => s.removeTrackFromHome);
@@ -111,6 +121,11 @@ export function ContextMenu() {
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const [playlistSubOpen, setPlaylistSubOpen] = useState(false);
+
+  useEffect(() => {
+    setPlaylistSubOpen(false);
+  }, [contextMenu]);
 
   useLayoutEffect(() => {
     if (!contextMenu) return;
@@ -179,6 +194,17 @@ export function ContextMenu() {
     const liked = isTrackLiked(track);
     const isDownloaded = downloadedIds.has(track.id);
     const firstArtistWithId = track.artists.find((a) => Boolean(a.id));
+    const trackProv = track.provider ? normalizeProviderKind(track.provider) : activeProvider;
+    const canEditSpotifyPlaylists = activeProvider === "spotify" && trackProv === "spotify";
+    const editableIds = new Set(library?.editablePlaylistIds ?? []);
+    const editablePlaylists = canEditSpotifyPlaylists
+      ? (library?.playlists ?? []).filter((p) => {
+          const pid = p.playlistId ?? p.browseId ?? p.id;
+          return editableIds.has(pid) || editableIds.has(p.id);
+        })
+      : [];
+    const canRemoveFromCurrentPlaylist =
+      canEditSpotifyPlaylists && Boolean(playlistId) && isPlaylistEditable(playlistId);
 
     return (
       <>
@@ -208,6 +234,65 @@ export function ContextMenu() {
             showToast(`Añadida a la cola: ${track.title}`);
           }}
         />
+
+        {canEditSpotifyPlaylists && (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setPlaylistSubOpen((v) => !v)}
+              className="w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 rounded-lg text-zinc-200 hover:bg-white/[0.08] transition-colors"
+            >
+              <span className="flex items-center gap-2.5 truncate">
+                <ListMusic className="w-3.5 h-3.5 shrink-0 opacity-85" />
+                <span className="truncate font-medium">Agregar a playlist</span>
+              </span>
+              <ChevronRight
+                className={`w-3.5 h-3.5 opacity-60 transition-transform ${
+                  playlistSubOpen ? "rotate-90" : ""
+                }`}
+              />
+            </button>
+
+            {playlistSubOpen && (
+              <div className="mt-1 ml-2 pl-2 border-l border-white/[0.08] max-h-44 overflow-y-auto sonora-scroll space-y-0.5">
+                <MenuRow
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  label="Nueva playlist"
+                  tone="accent"
+                  onClick={() => openCreatePlaylistModal(track)}
+                />
+                {editablePlaylists.map((pl) => {
+                  const pid = pl.playlistId ?? pl.browseId ?? pl.id;
+                  return (
+                    <MenuRow
+                      key={pid}
+                      icon={<ListMusic className="w-3.5 h-3.5" />}
+                      label={pl.title}
+                      onClick={() => {
+                        closeContextMenu();
+                        void addTracksToPlaylist(pid, [track], pl.title).catch(() => {
+                          showToast("No se pudo agregar a la playlist");
+                        });
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {canRemoveFromCurrentPlaylist && playlistId && (
+          <MenuRow
+            icon={<Trash2 className="w-3.5 h-3.5" />}
+            label="Quitar de esta playlist"
+            tone="danger"
+            onClick={() => {
+              closeContextMenu();
+              void removeTracksFromPlaylist(playlistId, [track.id]);
+            }}
+          />
+        )}
 
         <div className="my-1 border-t border-white/[0.08]" />
 
@@ -263,6 +348,14 @@ export function ContextMenu() {
         )}
 
         <div className="my-1 border-t border-white/[0.08]" />
+
+        {trackProv !== "youtube" && (
+          <MenuRow
+            icon={<AudioLines className="w-3.5 h-3.5" />}
+            label="Cambiar versión de audio"
+            onClick={() => openAudioVersionModal(track)}
+          />
+        )}
 
         {firstArtistWithId && (
           <MenuRow

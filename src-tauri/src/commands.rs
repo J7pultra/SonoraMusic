@@ -657,6 +657,76 @@ pub async fn set_like_status(
 }
 
 #[tauri::command]
+pub async fn create_playlist(
+    state: State<'_, AppState>,
+    name: String,
+    description: Option<String>,
+    is_public: Option<bool>,
+) -> Result<Playlist, String> {
+    match active_provider_kind(&state).await {
+        ProviderKind::Spotify => {
+            state
+                .spotify
+                .create_playlist(&name, description.as_deref(), is_public.unwrap_or(false))
+                .await
+        }
+        _ => Err("La creación de playlists solo está disponible en Spotify por ahora".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn add_tracks_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_ids: Vec<String>,
+) -> Result<(), String> {
+    match active_provider_kind(&state).await {
+        ProviderKind::Spotify => {
+            state
+                .spotify
+                .add_tracks_to_playlist(&playlist_id, &track_ids)
+                .await
+        }
+        _ => Err("La edición de playlists solo está disponible en Spotify por ahora".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn remove_tracks_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_ids: Vec<String>,
+) -> Result<(), String> {
+    match active_provider_kind(&state).await {
+        ProviderKind::Spotify => {
+            state
+                .spotify
+                .remove_tracks_from_playlist(&playlist_id, &track_ids)
+                .await
+        }
+        _ => Err("La edición de playlists solo está disponible en Spotify por ahora".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn update_playlist_details(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<(), String> {
+    match active_provider_kind(&state).await {
+        ProviderKind::Spotify => {
+            state
+                .spotify
+                .update_playlist_details(&playlist_id, &name, description.as_deref())
+                .await
+        }
+        _ => Err("La edición de playlists solo está disponible en Spotify por ahora".to_string()),
+    }
+}
+
+#[tauri::command]
 pub async fn get_stream_base_url(state: State<'_, AppState>) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{}/stream", state.proxy.port))
 }
@@ -682,14 +752,8 @@ pub async fn get_track_quality_badge(
     provider: Option<ProviderKind>,
 ) -> Result<Option<String>, String> {
     let lib = state.offline_store.get_library().await;
-    if let Some(off) = lib.tracks.into_iter().find(|t| t.id == video_id) {
-        if !off.quality_badge.is_empty() {
-            return Ok(Some(off.quality_badge));
-        }
-        let codec = if off.mime_type.contains("mp4") { "M4A" } else { "OPUS" };
-        if off.bitrate_kbps > 0 {
-            return Ok(Some(format!("{}k {}", off.bitrate_kbps, codec)));
-        }
+    if lib.tracks.iter().any(|t| t.id == video_id) {
+        return Ok(Some("OFFLINE".to_string()));
     }
 
     let kind = match provider {
@@ -703,13 +767,6 @@ pub async fn get_track_quality_badge(
 
     match kind {
         ProviderKind::Spotify => {
-            let s = state.spotify.session_state().read().await.clone();
-            if s.is_authenticated()
-                && s.account.as_ref().is_some_and(|a| a.is_premium)
-                && !state.spotify.is_librespot_in_cooldown()
-            {
-                return Ok(Some("320K OGG".to_string()));
-            }
             return Ok(Some("160K OPUS".to_string()));
         }
         ProviderKind::AppleMusic => {
@@ -760,11 +817,9 @@ pub async fn prefetch_track(state: State<'_, AppState>, video_id: String) -> Res
         match kind {
             ProviderKind::YouTubeMusic => prefetch_next_track(proxy, video_id).await,
             ProviderKind::Spotify => {
-                if !spotify.is_premium_active().await || spotify.is_librespot_in_cooldown() {
-                    if let Ok(meta) = spotify.get_track_info(&video_id).await {
-                        let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                        crate::audio::proxy::prefetch_bridge_track(proxy, q).await;
-                    }
+                if let Ok(meta) = spotify.get_track_info(&video_id).await {
+                    let q = crate::audio::BridgeTrackQuery::from_track(&meta);
+                    crate::audio::proxy::prefetch_bridge_track(proxy, q).await;
                 }
             }
             ProviderKind::AppleMusic => {
@@ -782,6 +837,90 @@ pub async fn prefetch_track(state: State<'_, AppState>, video_id: String) -> Res
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn prefetch_upcoming_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let kind = active_provider_kind(&state).await;
+    let proxy = state.proxy.clone();
+    let limited: Vec<Track> = tracks.into_iter().take(3).collect();
+
+    tokio::spawn(async move {
+        if kind == ProviderKind::YouTubeMusic {
+            if let Some(first) = limited.first() {
+                prefetch_next_track(proxy.clone(), first.id.clone()).await;
+            }
+            if proxy.bridge.is_level1_circuit_open() && !proxy.innertube.auth().read().await.is_authenticated() {
+                let ids: Vec<String> = limited.iter().map(|t| t.id.clone()).collect();
+                let _ = proxy.bridge.resolve_ytdlp_batch_urls(&ids).await;
+            }
+            return;
+        }
+
+        let queries: Vec<crate::audio::BridgeTrackQuery> = limited
+            .iter()
+            .map(crate::audio::BridgeTrackQuery::from_track)
+            .collect();
+        crate::audio::proxy::prefetch_upcoming_bridge_tracks(proxy, queries).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_audio_candidates(
+    state: State<'_, AppState>,
+    provider: Option<ProviderKind>,
+    track_id: String,
+) -> Result<Vec<crate::audio::AudioVersionCandidate>, String> {
+    let kind = match provider {
+        Some(p) => p,
+        None => active_provider_kind(&state).await,
+    };
+    let track = match kind {
+        ProviderKind::Spotify => state.spotify.get_track_info(&track_id).await?,
+        ProviderKind::AppleMusic => state.apple.get_track_info(&track_id).await?,
+        ProviderKind::SoundCloud => state.soundcloud.get_track_info(&track_id).await?,
+        ProviderKind::YouTubeMusic => Track {
+            id: track_id.clone(),
+            provider: ProviderKind::YouTubeMusic,
+            ..Default::default()
+        },
+    };
+    let q = crate::audio::BridgeTrackQuery::from_track(&track);
+    Ok(state.proxy.bridge.get_audio_candidates(&q).await)
+}
+
+#[tauri::command]
+pub async fn set_audio_match_override(
+    state: State<'_, AppState>,
+    provider: Option<ProviderKind>,
+    track_id: String,
+    candidate: crate::audio::AudioVersionCandidate,
+) -> Result<(), String> {
+    let kind = match provider {
+        Some(p) => p,
+        None => active_provider_kind(&state).await,
+    };
+    let q = crate::audio::BridgeTrackQuery {
+        provider: kind,
+        track_id,
+        title: candidate.title.clone(),
+        artist: candidate.artist.clone(),
+        album: None,
+        duration_secs: candidate.duration_secs,
+        isrc: None,
+    };
+    state
+        .proxy
+        .bridge
+        .set_audio_match_override(&q, &candidate)
+        .await
 }
 
 #[tauri::command]

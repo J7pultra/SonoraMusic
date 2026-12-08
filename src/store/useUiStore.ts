@@ -1,4 +1,4 @@
-﻿import { create } from "zustand";
+import { create } from "zustand";
 import type { MediaItem, Track } from "../types/music";
 
 export type AppRoute =
@@ -39,6 +39,9 @@ interface UiState {
   accentColor: string;
   toast: string | null;
   contextMenu: ContextMenuTarget | null;
+  createPlaylistModal: { pendingTrack: Track | null } | null;
+  editPlaylistModal: { playlistId: string; name: string; description: string } | null;
+  audioVersionModal: Track | null;
 
   currentRoute: () => AppRoute;
   canGoBack: () => boolean;
@@ -61,6 +64,12 @@ interface UiState {
   ) => void;
   openMediaContextMenu: (x: number, y: number, item: MediaItem) => void;
   closeContextMenu: () => void;
+  openCreatePlaylistModal: (pendingTrack?: Track | null) => void;
+  closeCreatePlaylistModal: () => void;
+  openEditPlaylistModal: (playlistId: string, name: string, description: string) => void;
+  closeEditPlaylistModal: () => void;
+  openAudioVersionModal: (track: Track) => void;
+  closeAudioVersionModal: () => void;
 }
 
 let toastTimer: number | null = null;
@@ -73,6 +82,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   accentColor: "var(--accent)",
   toast: null,
   contextMenu: null,
+  createPlaylistModal: null,
+  editPlaylistModal: null,
+  audioVersionModal: null,
 
   currentRoute: () => {
     const { history, historyIndex } = get();
@@ -143,4 +155,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     }),
 
   closeContextMenu: () => set({ contextMenu: null }),
+
+  openCreatePlaylistModal: (pendingTrack = null) =>
+    set({ createPlaylistModal: { pendingTrack }, contextMenu: null }),
+
+  closeCreatePlaylistModal: () => set({ createPlaylistModal: null }),
+
+  openEditPlaylistModal: (playlistId, name, description) =>
+    set({ editPlaylistModal: { playlistId, name, description }, contextMenu: null }),
+
+  closeEditPlaylistModal: () => set({ editPlaylistModal: null }),
+
+  openAudioVersionModal: (track) =>
+    set({ audioVersionModal: track, contextMenu: null }),
+
+  closeAudioVersionModal: () => set({ audioVersionModal: null }),
 }));

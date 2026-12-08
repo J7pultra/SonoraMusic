@@ -6,6 +6,7 @@ import type {
   AppConfig,
   AppleTokensPayload,
   ArtistProfile,
+  AudioVersionCandidate,
   AuthStatus,
   CacheStats,
   DownloadProgressEvent,
@@ -133,6 +134,30 @@ export const api = {
   setLikeStatus: (videoId: string, status: "LIKE" | "INDIFFERENT" | "DISLIKE") =>
     invoke<void>("set_like_status", { videoId, status }),
 
+  createPlaylist: (name: string, description?: string | null, isPublic = false) =>
+    invoke<Playlist>("create_playlist", {
+      name,
+      description: description ?? null,
+      isPublic,
+    }),
+
+  addTracksToPlaylist: (playlistId: string, trackIds: string[]) =>
+    invoke<void>("add_tracks_to_playlist", { playlistId, trackIds }),
+
+  removeTracksFromPlaylist: (playlistId: string, trackIds: string[]) =>
+    invoke<void>("remove_tracks_from_playlist", { playlistId, trackIds }),
+
+  updatePlaylistDetails: (
+    playlistId: string,
+    name: string,
+    description?: string | null,
+  ) =>
+    invoke<void>("update_playlist_details", {
+      playlistId,
+      name,
+      description: description ?? null,
+    }),
+
   getStreamBaseUrl: () => invoke<string>("get_stream_base_url"),
   getTrackDuration: (videoId: string) =>
     invoke<number | null>("get_track_duration", { videoId }),
@@ -142,6 +167,23 @@ export const api = {
       provider: provider ?? null,
     }),
   prefetchTrack: (videoId: string) => invoke<void>("prefetch_track", { videoId }),
+  prefetchUpcomingTracks: (tracks: Track[]) =>
+    invoke<void>("prefetch_upcoming_tracks", { tracks }),
+  getAudioCandidates: (trackId: string, provider?: ProviderKind) =>
+    invoke<AudioVersionCandidate[]>("get_audio_candidates", {
+      trackId,
+      provider: provider ?? null,
+    }),
+  setAudioMatchOverride: (
+    trackId: string,
+    candidate: AudioVersionCandidate,
+    provider?: ProviderKind,
+  ) =>
+    invoke<void>("set_audio_match_override", {
+      trackId,
+      candidate,
+      provider: provider ?? null,
+    }),
 
   syncPlaybackState: (
     track: Track | null,

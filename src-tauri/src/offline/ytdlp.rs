@@ -11,7 +11,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch, Mutex};
 
-use crate::config::bin_dir;
+use crate::audio::matcher::{
+    pick_best_candidate, CandidateInput, MatchSourceKind, QueryProfile, MIN_ACCEPTABLE_SCORE,
+};
+use crate::config::{bin_dir, ytdlp_cache_dir};
 use crate::models::Track;
 use crate::providers::ProviderKind;
 
@@ -120,15 +123,28 @@ pub async fn ensure_ytdlp_binary(http: &Client) -> Result<PathBuf, String> {
 async fn search_candidates(bin: &Path, query: &str) -> Vec<YtCandidate> {
     let mut cmd = Command::new(bin);
     configure_hidden_command(&mut cmd);
-    cmd.args([
-        "--dump-json",
-        "--flat-playlist",
-        "--no-warnings",
-        "--ignore-errors",
-        query,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.kill_on_drop(true);
+    let mut args = vec![
+        "--dump-json".to_string(),
+        "--flat-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--no-check-certificates".to_string(),
+        "--socket-timeout".to_string(),
+        "6".to_string(),
+        "--extractor-retries".to_string(),
+        "1".to_string(),
+        "--retries".to_string(),
+        "1".to_string(),
+        "--ignore-errors".to_string(),
+    ];
+    if let Ok(cache_p) = ytdlp_cache_dir() {
+        args.push("--cache-dir".to_string());
+        args.push(cache_p.to_string_lossy().to_string());
+    }
+    args.push(query.to_string());
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     let Ok(out) = cmd.output().await else {
         return Vec::new();
@@ -151,73 +167,36 @@ pub fn select_best_candidate(
         return None;
     }
 
-    let orig_ctx = format!("{} {}", title.to_lowercase(), album.to_lowercase());
-    let artist_lower = artist.to_lowercase();
-    let title_lower = title.to_lowercase();
+    let profile = QueryProfile::new(
+        title,
+        artist,
+        (!album.trim().is_empty()).then_some(album),
+        target_duration_sec,
+    );
+    let mapped: Vec<CandidateInput> = candidates
+        .iter()
+        .map(|cand| CandidateInput {
+            source: MatchSourceKind::YouTube,
+            resolved_id: cand.id.clone(),
+            title: cand.title.clone(),
+            artist_or_channel: cand
+                .channel
+                .clone()
+                .or_else(|| cand.uploader.clone())
+                .unwrap_or_default(),
+            duration_secs: cand.duration.map(|d| d.round() as u64),
+            thumbnail_url: String::new(),
+            isrc_matched: false,
+        })
+        .collect();
 
-    let penalty_words = [
-        "live",
-        "en vivo",
-        "concert",
-        "concierto",
-        "cover",
-        "slowed",
-        "reverb",
-        "remix",
-        "8d",
-        "nightcore",
-        "karaoke",
-        "instrumental",
-        "sped up",
-        "tutorial",
-        "reaction",
-        "lyric video",
-    ];
-
+    let (best, score) = pick_best_candidate(&profile, &mapped)?;
+    if score < MIN_ACCEPTABLE_SCORE {
+        return None;
+    }
     candidates
         .iter()
-        .max_by_key(|cand| {
-            let mut score: i64 = 0;
-            let cand_title = cand.title.to_lowercase();
-            let cand_channel = cand
-                .channel
-                .as_deref()
-                .or(cand.uploader.as_deref())
-                .unwrap_or("")
-                .to_lowercase();
-
-            if let (Some(target), Some(dur_f)) = (target_duration_sec, cand.duration) {
-                let dur = dur_f.round() as u64;
-                let diff = target.abs_diff(dur);
-                if diff <= 3 {
-                    score += 60;
-                } else if diff <= 7 {
-                    score += 45 - (diff as i64) * 3;
-                } else if diff <= 15 {
-                    score += 10 - (diff as i64);
-                } else {
-                    score -= (diff as i64) * 2;
-                }
-            }
-
-            for kw in penalty_words {
-                if cand_title.contains(kw) && !orig_ctx.contains(kw) {
-                    score -= 60;
-                }
-            }
-
-            if cand_channel.ends_with(" - topic") || (!artist_lower.is_empty() && cand_channel.contains(&artist_lower)) {
-                score += 22;
-            }
-            if cand_title.contains("official audio") || cand_title.contains("provided to youtube") {
-                score += 15;
-            }
-            if !title_lower.is_empty() && cand_title.contains(&title_lower) {
-                score += 12;
-            }
-
-            score
-        })
+        .find(|c| c.id == best.resolved_id)
         .cloned()
 }
 
@@ -311,19 +290,34 @@ where
 
     let mut cmd = Command::new(&bin);
     configure_hidden_command(&mut cmd);
-    cmd.args([
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-        "--newline",
-        "--progress",
-        "--no-playlist",
-        "--no-warnings",
-        "-o",
-        &out_template.to_string_lossy(),
-        &video_url,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut args = vec![
+        "-f".to_string(),
+        "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio".to_string(),
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--no-check-certificates".to_string(),
+        "--socket-timeout".to_string(),
+        "6".to_string(),
+        "--extractor-retries".to_string(),
+        "1".to_string(),
+        "--retries".to_string(),
+        "1".to_string(),
+    ];
+    if let Ok(cache_p) = ytdlp_cache_dir() {
+        args.push("--cache-dir".to_string());
+        args.push(cache_p.to_string_lossy().to_string());
+    }
+    args.extend([
+        "-o".to_string(),
+        out_template.to_string_lossy().to_string(),
+        video_url.clone(),
+    ]);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()

@@ -337,6 +337,7 @@ impl AppleMusicProvider {
             liked_albums,
             artists: Vec::new(),
             history,
+            editable_playlist_ids: Vec::new(),
         })
     }
 

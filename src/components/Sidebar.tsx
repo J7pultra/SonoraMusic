@@ -11,6 +11,7 @@ import {
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -24,8 +25,9 @@ import type { UpdateInfo } from "../types/music";
 import { TrackCover } from "./TrackCover";
 
 export function Sidebar() {
-  const { sidebarCollapsed, toggleSidebar, currentRoute, navigate } = useUiStore();
-  const { library, authStatus } = useLibraryStore();
+  const { sidebarCollapsed, toggleSidebar, currentRoute, navigate, openCreatePlaylistModal } =
+    useUiStore();
+  const { library, authStatus, activeProvider } = useLibraryStore();
   const offlineCount = useOfflineStore((s) => s.tracks.length);
   const activeQueueCount = useOfflineStore((s) => s.queueCount);
   const [quickQuery, setQuickQuery] = useState("");
@@ -201,8 +203,20 @@ export function Sidebar() {
       {/* Playlists & Personal Shortcuts */}
       <div className="flex-1 min-h-0 flex flex-col px-3 py-2.5">
         {!sidebarCollapsed && (
-          <div className="px-1 pb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-            Playlists
+          <div className="px-1 pb-2 flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Playlists
+            </span>
+            {authStatus.authenticated && activeProvider === "spotify" && (
+              <button
+                type="button"
+                onClick={() => openCreatePlaylistModal(null)}
+                title="Nueva playlist"
+                className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08] transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
 

@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::audio::bridge::{AnonymousAudioBridge, BridgeTrackQuery};
+use crate::audio::matcher::MatchSourceKind;
 use crate::audio::proxy::{build_stream_http_clients, send_stream_candidates_with_alr};
 use crate::audio::resolver::StreamResolver;
 use crate::auth::sapisid::unix_timestamp_secs;
@@ -890,10 +891,23 @@ async fn process_single_job(
     }
 
     // Route 2 ("Placebo" Offline): AnonymousAudioBridge match + yt-dlp.exe for Spotify, Apple Music, YTM Free, SC SNIP, or YTM Premium fallback
-    let matched_yt_id = bridge.match_track(&BridgeTrackQuery::from_track(track)).await.ok();
-    let matched_yt_url = matched_yt_id
-        .as_deref()
-        .map(|id| format!("https://music.youtube.com/watch?v={id}"));
+    let match_res = bridge.match_track(&BridgeTrackQuery::from_track(track)).await;
+    let matched_yt_id = match &match_res {
+        Ok(rec) if rec.source == MatchSourceKind::YouTube => Some(rec.resolved_id.clone()),
+        _ => None,
+    };
+    let matched_url = match match_res {
+        Ok(ref rec) if rec.source == MatchSourceKind::YouTube => {
+            Some(format!("https://music.youtube.com/watch?v={}", rec.resolved_id))
+        }
+        Ok(ref rec) if rec.source == MatchSourceKind::SoundCloud => {
+            Some(format!("https://api-v2.soundcloud.com/tracks/{}", rec.resolved_id))
+        }
+        Err(ref e) if e == "TRACK_UNAVAILABLE" => {
+            return JobOutcome::Failed("No disponible para reproducir".to_string());
+        }
+        _ => None,
+    };
 
     let safe_id = sanitize_id(&video_id);
     let audio_dir = store.audio_file_path("").parent().unwrap().to_path_buf();
@@ -943,7 +957,7 @@ async fn process_single_job(
         &artist_str,
         &safe_id,
         &audio_dir,
-        matched_yt_url,
+        matched_url,
         cancel_handle,
         cancel_rx,
         pause_rx,

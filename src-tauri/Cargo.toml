@@ -1,6 +1,6 @@
 [package]
 name = "sonora-ytm"
-version = "0.1.7"
+version = "0.1.8"
 description = "Sonora - Cliente nativo de YouTube Music para Windows"
 authors = ["Sonora"]
 edition = "2021"
@@ -33,10 +33,6 @@ raw-window-handle = "0.6"
 url = "2"
 regex = "1"
 rquickjs = "0.15"
-librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
-librespot-audio = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
-librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
-librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

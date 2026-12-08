@@ -32,9 +32,10 @@ use crate::providers::soundcloud::{SoundCloudProvider, SoundCloudStreamInfo};
 use crate::providers::spotify::SpotifyProvider;
 use crate::providers::ProviderKind;
 
-const PREFETCH_BYTES: usize = 2 * 1024 * 1024;
-const EXPOSE_HEADERS: &str = "Content-Length, Content-Range, Accept-Ranges, X-Sonora-Quality";
+const PREFETCH_BYTES: usize = 512 * 1024;
+const EXPOSE_HEADERS: &str = "Content-Length, Content-Range, Accept-Ranges, X-Sonora-Quality, X-Sonora-Error";
 const HEADER_QUALITY: &str = "X-Sonora-Quality";
+const HEADER_ERROR: &str = "X-Sonora-Error";
 
 #[derive(Clone)]
 pub struct AudioProxyState {
@@ -269,6 +270,58 @@ pub async fn prefetch_bridge_track(state: AudioProxyState, query: BridgeTrackQue
     }
 }
 
+pub async fn prefetch_upcoming_bridge_tracks(
+    state: AudioProxyState,
+    queries: Vec<BridgeTrackQuery>,
+) {
+    if queries.is_empty() {
+        return;
+    }
+
+    // 1. Bounded parallel precision matching (<= 3 tracks at once)
+    let matched_results: Vec<(BridgeTrackQuery, Option<crate::audio::BridgeMatchRecord>)> =
+        futures_util::stream::iter(queries.into_iter().take(3))
+            .map(|q| {
+                let st = state.clone();
+                async move {
+                    let cache_key = q.cache_key();
+                    if st.offline.has_track(&q.track_id).await
+                        || st.cache.get_cached(&cache_key).await.is_some()
+                    {
+                        return (q, None);
+                    }
+                    let m = st.bridge.match_track(&q).await.ok();
+                    (q, m)
+                }
+            })
+            .buffered(3)
+            .collect()
+            .await;
+
+    // 2. If Level 1 is globally open in cooldown, warm up to 3 YT URLs in ONE yt-dlp batch call
+    if state.bridge.is_level1_circuit_open() {
+        let yt_ids: Vec<String> = matched_results
+            .iter()
+            .filter_map(|(_, rec)| {
+                rec.as_ref()
+                    .filter(|r| r.source == crate::audio::MatchSourceKind::YouTube)
+                    .map(|r| r.resolved_id.clone())
+            })
+            .collect();
+        if !yt_ids.is_empty() {
+            let _ = state.bridge.resolve_ytdlp_batch_urls(&yt_ids).await;
+        }
+    }
+
+    // 3. Always warm first 512 KB into PrefetchChunk for index + 1
+    if let Some((first_q, Some(_))) = matched_results.first() {
+        let first_key = first_q.cache_key();
+        if state.cache.get_prefetch(&first_key).await.is_none() {
+            prefetch_bridge_track(state.clone(), first_q.clone()).await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn warm_remote_prefetch(
     state: &AudioProxyState,
@@ -451,6 +504,16 @@ fn is_pipeable_range(range_hdr: Option<&str>) -> bool {
     }
 }
 
+fn track_unavailable_response() -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(HEADER_ERROR, "track_unavailable")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS)
+        .body(Body::empty())
+        .unwrap_or_else(|_| empty_error(StatusCode::NOT_FOUND))
+}
+
 /// Serves a resolved `BridgeTrackQuery` exclusively via `AnonymousAudioBridge` (completely isolated from user cookies).
 async fn serve_via_bridge(
     state: &AudioProxyState,
@@ -465,6 +528,9 @@ async fn serve_via_bridge(
         .map(String::from);
     let cache_key = query.cache_key();
     let is_head = method == Method::HEAD;
+    if !is_head {
+        state.bridge.begin_active_stream();
+    }
     let allow_pipe = !is_head && is_pipeable_range(range_hdr.as_deref());
 
     match state.bridge.resolve_audio_for_query(query, allow_pipe).await {
@@ -480,6 +546,10 @@ async fn serve_via_bridge(
                 t_total,
             )
             .await
+        }
+        Err(e) if e == "TRACK_UNAVAILABLE" => {
+            log_internal("proxy", &format!("Track unavailable for {cache_key}"));
+            track_unavailable_response()
         }
         Err(e) => {
             log_internal("proxy", &format!("AnonymousAudioBridge failed for {}: {e}", cache_key));
@@ -580,11 +650,18 @@ async fn serve_bridge_stream(
                 is_head,
             );
 
-            let resp = if source_label == "bridge_l1" {
+            let l1_client = match source_label.as_str() {
+                "potoken_tv" => Some("TVHTML5"),
+                "potoken_webremix" => Some("WEB_REMIX"),
+                "bridge_l1" => Some("WEB_REMIX"),
+                _ => None,
+            };
+
+            let resp = if let Some(client_name) = l1_client {
                 match tokio::time::timeout(Duration::from_secs(8), remote_fut).await {
                     Ok(res) => res,
                     Err(_) => {
-                        state.bridge.trip_client_breaker("WEB_REMIX", "upstream_timeout_8s");
+                        state.bridge.trip_client_breaker(client_name, "upstream_timeout_8s");
                         Err(StatusCode::GATEWAY_TIMEOUT)
                     }
                 }
@@ -605,9 +682,9 @@ async fn serve_bridge_stream(
                     r
                 }
                 Err(_) => {
-                    // Upstream returned 403/410/0-bytes/HTML or timed out: trip WEB_REMIX if bridge_l1 & force Level 2 yt-dlp
-                    if source_label == "bridge_l1" {
-                        state.bridge.trip_client_breaker("WEB_REMIX", "upstream_error");
+                    // Upstream returned 403/410/0-bytes/HTML or timed out: trip Level 1 client & force Level 2 yt-dlp
+                    if let Some(client_name) = l1_client {
+                        state.bridge.trip_client_breaker(client_name, "upstream_error");
                     }
                     state.bridge.invalidate_video(&video_id).await;
                     let allow_pipe = !is_head && is_pipeable_range(range_hdr);
@@ -938,31 +1015,7 @@ async fn handle_spotify_stream(
         return hit;
     }
 
-    // Priority #3: Spotify Premium native 320 kbps Ogg Vorbis via librespot (skipped on Free accounts)
-    if state.spotify.is_premium_active().await {
-        let t_ls = Instant::now();
-        match state.spotify.resolve_premium_ogg_bytes(&track_id).await {
-            Ok((bytes, badge)) => {
-                let norm_badge = badge.to_ascii_uppercase();
-                state.record_quality(&cache_key, &norm_badge).await;
-                let ls_ms = t_ls.elapsed().as_millis() as u64;
-                log_stream_timing("spotify", &track_id, "librespot", 0, ls_ms, t_total.elapsed().as_millis() as u64);
-                return serve_bytes_with_range(
-                    &bytes,
-                    "audio/ogg",
-                    &norm_badge,
-                    range_hdr.as_deref(),
-                    method == Method::HEAD,
-                );
-            }
-            Err(e) if e == "SPOTIFY_FREE_ACCOUNT" => {}
-            Err(e) => {
-                log_internal("proxy", &format!("Spotify librespot fallback for {track_id}: {e}"));
-            }
-        }
-    }
-
-    // Priority #4: Isolated AnonymousAudioBridge (160K OPUS, zero Google cookies)
+    // Priority #3: Unified Isolated AnonymousAudioBridge (Free & Premium Spotify share fast streaming)
     let meta = match state.spotify.get_track_info(&track_id).await {
         Ok(m) => m,
         Err(e) => {
@@ -1370,6 +1423,9 @@ async fn serve_ytm_stream(
     }
 
     // Priority #4: AnonymousAudioBridge resilient fallback (guest / Free / 403 / LOGIN_REQUIRED / PlayerCipher fail)
+    if !is_head {
+        state.bridge.begin_active_stream();
+    }
     let allow_pipe = !is_head && is_pipeable_range(range_hdr.as_deref());
     match state
         .bridge

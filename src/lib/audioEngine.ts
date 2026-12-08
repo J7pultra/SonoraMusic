@@ -12,7 +12,7 @@ export interface AudioEngineCallbacks {
   onAutoMixTrigger: () => void;
   onMixSwap: () => void;
   onMixStateChange: (mixing: boolean) => void;
-  onError: (msg: string) => void;
+  onError: (msg: string, unavailable?: boolean) => void;
 }
 
 interface Deck {
@@ -210,22 +210,42 @@ class SonoraAudioEngine {
       if (deck !== this.activeDeck) return;
       if (!deck.audio.src || deck.audio.src === window.location.href) return;
       deck.ready = false;
-      if (!deck.retriedOnError) {
-        deck.retriedOnError = true;
-        const src = deck.audio.src;
-        deck.audio.src = src;
-        deck.audio.load();
-        void deck.audio.play().catch((err) => {
-          if (!isBenignAbortError(err)) {
-            this.callbacks?.onPlayingChange(false);
-            this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR);
-          }
-        });
-        return;
-      }
-      this.callbacks?.onPlayingChange(false);
-      this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR);
+      const src = deck.audio.src;
+      void this.isTrackUnavailableError(src).then((unavail) => {
+        if (deck !== this.activeDeck || deck.audio.src !== src) return;
+        if (unavail) {
+          this.callbacks?.onPlayingChange(false);
+          this.callbacks?.onError("No disponible para reproducir", true);
+          return;
+        }
+        if (!deck.retriedOnError) {
+          deck.retriedOnError = true;
+          deck.audio.src = src;
+          deck.audio.load();
+          void deck.audio.play().catch((err) => {
+            if (!isBenignAbortError(err)) {
+              this.callbacks?.onPlayingChange(false);
+              this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR, false);
+            }
+          });
+          return;
+        }
+        this.callbacks?.onPlayingChange(false);
+        this.callbacks?.onError(FRIENDLY_PLAYBACK_ERROR, false);
+      });
     });
+  }
+
+  private async isTrackUnavailableError(url: string): Promise<boolean> {
+    try {
+      const resp = await fetch(url, { method: "HEAD" });
+      return (
+        resp.status === 404 ||
+        resp.headers.get("X-Sonora-Error") === "track_unavailable"
+      );
+    } catch {
+      return false;
+    }
   }
 
   public setCallbacks(callbacks: AudioEngineCallbacks) {
@@ -503,6 +523,9 @@ class SonoraAudioEngine {
           } catch (retryErr) {
             if (isBenignAbortError(retryErr)) return;
           }
+        }
+        if (await this.isTrackUnavailableError(url)) {
+          throw new Error("TRACK_UNAVAILABLE");
         }
         throw new Error(FRIENDLY_PLAYBACK_ERROR);
       }

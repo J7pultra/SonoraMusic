@@ -209,11 +209,25 @@ pub struct AuthStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct LibraryData {
     pub playlists: Vec<MediaItem>,
     pub liked_albums: Vec<MediaItem>,
     pub artists: Vec<MediaItem>,
     pub history: Vec<Track>,
+    pub editable_playlist_ids: Vec<String>,
+}
+
+impl Default for LibraryData {
+    fn default() -> Self {
+        Self {
+            playlists: Vec::new(),
+            liked_albums: Vec::new(),
+            artists: Vec::new(),
+            history: Vec::new(),
+            editable_playlist_ids: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

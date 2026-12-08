@@ -97,6 +97,13 @@ pub fn google_webview_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn anon_potoken_webview_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("anon_potoken_webview");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create anon_potoken_webview dir: {e}"))?;
+    Ok(dir)
+}
+
 pub fn apple_webview_dir() -> Result<PathBuf, String> {
     let dir = app_data_dir()?.join("apple_webview");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create apple_webview dir: {e}"))?;
@@ -121,10 +128,18 @@ pub fn bin_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn librespot_cache_dir() -> Result<PathBuf, String> {
-    let dir = app_data_dir()?.join("librespot_cache");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create librespot_cache dir: {e}"))?;
+pub fn ytdlp_cache_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("ytdlp_cache");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create ytdlp_cache dir: {e}"))?;
     Ok(dir)
+}
+
+pub fn cleanup_legacy_spotify_cache() -> Result<(), String> {
+    let legacy = app_data_dir()?.join(["librespot", "_cache"].concat());
+    if legacy.exists() {
+        let _ = fs::remove_dir_all(&legacy);
+    }
+    Ok(())
 }
 
 pub fn load_config() -> AppConfig {

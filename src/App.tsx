@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { ContextMenu } from "./components/ContextMenu";
+import { AudioVersionModal } from "./components/AudioVersionModal";
 import { IslandSyncBridge } from "./components/IslandSyncBridge";
+import { PlaylistModals } from "./components/PlaylistModals";
 import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
 import { TopTransportBar } from "./components/TopTransportBar";
@@ -222,6 +224,8 @@ function MainApp() {
       </div>
 
       <ContextMenu />
+      <PlaylistModals />
+      <AudioVersionModal />
 
       <AnimatePresence>
         {toast && (

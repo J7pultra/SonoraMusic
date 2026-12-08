@@ -130,6 +130,14 @@ impl AudioCache {
         guard.get(video_id).cloned()
     }
 
+    pub async fn remove(&self, video_id: &str) {
+        self.prefetch.write().await.remove(video_id);
+        let _guard = self.io_lock.lock().await;
+        let _ = fs::remove_file(self.audio_path(video_id));
+        let _ = fs::remove_file(self.meta_path(video_id));
+        let _ = fs::remove_file(self.part_path(video_id));
+    }
+
     pub async fn enforce_lru(&self) {
         let max_mb = self.config.read().await.cache_max_mb;
         let max_bytes = max_mb.saturating_mul(1024 * 1024);

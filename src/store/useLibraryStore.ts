@@ -6,7 +6,9 @@ import {
   type AuthStatus,
   type HomeFeed,
   type LibraryData,
+  type MediaItem,
   type PersonalizedHomePayload,
+  type Playlist,
   type ProviderKind,
   type Track,
 } from "../types/music";
@@ -37,6 +39,8 @@ interface LibraryState {
   library: LibraryData | null;
   libraryLoading: boolean;
   likedOverrides: Record<string, "LIKE" | "INDIFFERENT">;
+  playlistVersions: Record<string, number>;
+  optimisticRemovedByPlaylist: Record<string, string[]>;
 
   initAuth: () => Promise<void>;
   refreshAllStatuses: () => Promise<void>;
@@ -53,6 +57,24 @@ interface LibraryState {
   removeTrackFromHome: (trackId: string) => void;
   fetchMoreHome: () => Promise<void>;
   fetchLibrary: () => Promise<void>;
+  isPlaylistEditable: (playlistId: string | null | undefined) => boolean;
+  getEditablePlaylists: () => MediaItem[];
+  createPlaylist: (
+    name: string,
+    description?: string,
+    isPublic?: boolean,
+  ) => Promise<Playlist>;
+  addTracksToPlaylist: (
+    playlistId: string,
+    tracks: Track[],
+    playlistTitle?: string,
+  ) => Promise<void>;
+  removeTracksFromPlaylist: (playlistId: string, trackIds: string[]) => Promise<void>;
+  updatePlaylistDetails: (
+    playlistId: string,
+    name: string,
+    description?: string,
+  ) => Promise<void>;
   isTrackLiked: (track: Track | null | undefined) => boolean;
   toggleLike: (track: Track) => Promise<void>;
 }
@@ -100,6 +122,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   library: null,
   libraryLoading: false,
   likedOverrides: {},
+  playlistVersions: {},
+  optimisticRemovedByPlaylist: {},
 
   refreshAllStatuses: async () => {
     try {
@@ -469,6 +493,161 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
   },
 
+  isPlaylistEditable: (playlistId) => {
+    if (!playlistId || get().activeProvider !== "spotify") return false;
+    const clean = playlistId.replace(/^spotify:playlist:/, "");
+    const ids = get().library?.editablePlaylistIds ?? [];
+    return ids.includes(clean) || ids.includes(playlistId);
+  },
+
+  getEditablePlaylists: () => {
+    if (get().activeProvider !== "spotify") return [];
+    const lib = get().library;
+    if (!lib) return [];
+    const editable = new Set(lib.editablePlaylistIds ?? []);
+    return lib.playlists.filter((p) => {
+      const pid = p.playlistId ?? p.browseId ?? p.id;
+      return editable.has(pid) || editable.has(p.id);
+    });
+  },
+
+  createPlaylist: async (name, description = "", isPublic = false) => {
+    const created = await api.createPlaylist(name, description, isPublic);
+    const authorName = get().authStatus.account?.name ?? "Tú";
+    const newItem: MediaItem = {
+      id: created.id,
+      title: created.title,
+      subtitle: `Playlist • ${created.author ?? authorName}`,
+      thumbnailUrl: created.thumbnailUrl,
+      itemType: "playlist",
+      videoId: null,
+      browseId: created.id,
+      playlistId: created.id,
+      artists: [],
+      album: null,
+      durationSeconds: null,
+      durationText: null,
+    };
+    set((s) => {
+      const cur = s.library ?? {
+        playlists: [],
+        likedAlbums: [],
+        artists: [],
+        history: [],
+        editablePlaylistIds: [],
+      };
+      const nextEditable = Array.from(
+        new Set([...(cur.editablePlaylistIds ?? []), created.id]),
+      );
+      return {
+        library: {
+          ...cur,
+          playlists: [
+            newItem,
+            ...cur.playlists.filter((p) => (p.playlistId ?? p.id) !== created.id),
+          ],
+          editablePlaylistIds: nextEditable,
+        },
+        playlistVersions: {
+          ...s.playlistVersions,
+          [created.id]: (s.playlistVersions[created.id] ?? 0) + 1,
+        },
+      };
+    });
+    useUiStore.getState().showToast("Playlist creada en tu cuenta");
+    return created;
+  },
+
+  addTracksToPlaylist: async (playlistId, tracks, playlistTitle) => {
+    const cleanPid = playlistId.replace(/^spotify:playlist:/, "");
+    const ids = tracks
+      .filter((t) => !t.provider || normalizeProviderKind(t.provider) === "spotify")
+      .map((t) => t.id.replace(/^spotify:track:/, ""))
+      .filter(Boolean);
+    if (ids.length === 0) {
+      throw new Error("Canción incompatible con playlist de Spotify");
+    }
+    await api.addTracksToPlaylist(cleanPid, ids);
+    set((s) => ({
+      playlistVersions: {
+        ...s.playlistVersions,
+        [cleanPid]: (s.playlistVersions[cleanPid] ?? 0) + 1,
+        [playlistId]: (s.playlistVersions[playlistId] ?? 0) + 1,
+      },
+    }));
+    const targetName =
+      playlistTitle ??
+      get().library?.playlists.find(
+        (p) => (p.playlistId ?? p.browseId ?? p.id) === cleanPid,
+      )?.title ??
+      "la playlist";
+    useUiStore.getState().showToast(`Agregada a ${targetName}`);
+    void get().fetchLibrary();
+  },
+
+  removeTracksFromPlaylist: async (playlistId, trackIds) => {
+    const cleanPid = playlistId.replace(/^spotify:playlist:/, "");
+    const cleanIds = trackIds.map((id) => id.replace(/^spotify:track:/, "")).filter(Boolean);
+    if (cleanIds.length === 0) return;
+
+    set((s) => ({
+      optimisticRemovedByPlaylist: {
+        ...s.optimisticRemovedByPlaylist,
+        [cleanPid]: Array.from(
+          new Set([...(s.optimisticRemovedByPlaylist[cleanPid] ?? []), ...cleanIds]),
+        ),
+      },
+    }));
+
+    try {
+      await api.removeTracksFromPlaylist(cleanPid, cleanIds);
+      set((s) => ({
+        playlistVersions: {
+          ...s.playlistVersions,
+          [cleanPid]: (s.playlistVersions[cleanPid] ?? 0) + 1,
+          [playlistId]: (s.playlistVersions[playlistId] ?? 0) + 1,
+        },
+      }));
+      useUiStore.getState().showToast("Eliminada de la playlist");
+      void get().fetchLibrary();
+    } catch (err) {
+      set((s) => ({
+        optimisticRemovedByPlaylist: {
+          ...s.optimisticRemovedByPlaylist,
+          [cleanPid]: (s.optimisticRemovedByPlaylist[cleanPid] ?? []).filter(
+            (id) => !cleanIds.includes(id),
+          ),
+        },
+      }));
+      useUiStore.getState().showToast("No se pudo eliminar de la playlist");
+      throw err;
+    }
+  },
+
+  updatePlaylistDetails: async (playlistId, name, description = "") => {
+    const cleanPid = playlistId.replace(/^spotify:playlist:/, "");
+    await api.updatePlaylistDetails(cleanPid, name, description);
+    set((s) => ({
+      library: s.library
+        ? {
+            ...s.library,
+            playlists: s.library.playlists.map((p) => {
+              const pid = p.playlistId ?? p.browseId ?? p.id;
+              return pid === cleanPid || p.id === cleanPid
+                ? { ...p, title: name.trim() }
+                : p;
+            }),
+          }
+        : null,
+      playlistVersions: {
+        ...s.playlistVersions,
+        [cleanPid]: (s.playlistVersions[cleanPid] ?? 0) + 1,
+        [playlistId]: (s.playlistVersions[playlistId] ?? 0) + 1,
+      },
+    }));
+    useUiStore.getState().showToast("Playlist actualizada");
+  },
+
   isTrackLiked: (track) => {
     if (!track) return false;
     const override = get().likedOverrides[track.id];
@@ -484,6 +663,12 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }));
     try {
       await api.setLikeStatus(track.id, nextStatus);
+      set((s) => ({
+        playlistVersions: {
+          ...s.playlistVersions,
+          VLLM: (s.playlistVersions.VLLM ?? 0) + 1,
+        },
+      }));
       if (nextStatus === "LIKE") {
         void api.tasteRecordSignal({
           kind: "like",

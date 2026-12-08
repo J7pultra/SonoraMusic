@@ -445,6 +445,7 @@ impl InnerTubeClient {
             liked_albums,
             artists,
             history,
+            editable_playlist_ids: Vec::new(),
         })
     }
 

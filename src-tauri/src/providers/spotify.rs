@@ -1,42 +1,22 @@
-use std::collections::{HashMap, VecDeque};
-use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use librespot_audio::{AudioDecrypt, AudioFile};
-use librespot_core::authentication::Credentials;
-use librespot_core::cache::Cache as LibrespotCache;
-use librespot_core::config::SessionConfig;
-use librespot_core::{FileId, Session, SpotifyId, SpotifyUri};
-use librespot_metadata::audio::{AudioFileFormat, AudioFiles};
-use librespot_metadata::restriction::Restrictions;
-use librespot_metadata::{Metadata, Track as SpotMetaTrack};
-use librespot_oauth::OAuthClientBuilder;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
 use crate::config::{
-    atomic_write_json, librespot_cache_dir, read_json_or_default, spotify_session_path,
+    atomic_write_json, cleanup_legacy_spotify_cache, read_json_or_default, spotify_session_path,
     spotify_webview_dir,
 };
-use crate::logger::log_internal;
 use crate::models::{
     Album, AlbumRef, ArtistProfile, ArtistRef, AuthStatus, HomeSection, LibraryData, MediaItem,
     Playlist, SearchResults, Track, UserAccount,
@@ -53,13 +33,6 @@ const PATHFINDER_V1_URL: &str = "https://api-partner.spotify.com/pathfinder/v1/q
 const PATHFINDER_V2_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 const SPCLIENT_BASE: &str = "https://spclient.wg.spotify.com";
 const TITLE_BRIDGE_PREFIX: &str = "__SONORA_SP__:";
-const LIBRESPOT_OAUTH_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
-const LIBRESPOT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
-const LIBRESPOT_OAUTH_BIND_ADDR: &str = "127.0.0.1:8898";
-const LIBRESPOT_OAUTH_SCOPE: &str = "streaming";
-const LIBRESPOT_OAUTH_WINDOW: &str = "spotify-librespot-oauth";
-const LIBRESPOT_CRED_COOLDOWN_SECS: u64 = 300;
-const LIBRESPOT_AUDIO_KEY_COOLDOWN_SECS: i64 = 30 * 60;
 
 fn fallback_pathfinder_hash(op: &str) -> Option<&'static str> {
     match op {
@@ -337,7 +310,6 @@ pub struct SpotifySessionData {
     pub account: Option<UserAccount>,
     pub user_id: String,
     pub needs_cookie_clear: bool,
-    pub librespot_refresh_token: Option<String>,
 }
 
 impl SpotifySessionData {
@@ -381,45 +353,6 @@ pub fn clear_spotify_session_file() -> Result<(), String> {
     Ok(())
 }
 
-struct OggMemoryCache {
-    map: HashMap<String, (Bytes, String)>,
-    order: VecDeque<String>,
-    max_entries: usize,
-}
-
-impl OggMemoryCache {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries,
-        }
-    }
-
-    fn get(&self, id: &str) -> Option<(Bytes, String)> {
-        self.map.get(id).cloned()
-    }
-
-    fn insert(&mut self, id: String, data: Bytes, badge: String) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(id.clone()) {
-            e.insert((data, badge));
-            return;
-        }
-        while self.order.len() >= self.max_entries {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            }
-        }
-        self.order.push_back(id.clone());
-        self.map.insert(id, (data, badge));
-    }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-}
-
 #[derive(Clone)]
 pub struct SpotifyProvider {
     pub session: Arc<RwLock<SpotifySessionData>>,
@@ -428,16 +361,6 @@ pub struct SpotifyProvider {
     refresh_lock: Arc<Mutex<()>>,
     hash_refresh_lock: Arc<Mutex<()>>,
     last_hash_refresh: Arc<AtomicU64>,
-    librespot_session: Arc<Mutex<Option<Session>>>,
-    librespot_cooldown_until: Arc<AtomicU64>,
-    librespot_cred_cooldown_until: Arc<AtomicU64>,
-    audio_key_failures: Arc<AtomicU32>,
-    audio_key_cooldown_until: Arc<AtomicI64>,
-    first_audio_key_logged: Arc<AtomicBool>,
-    librespot_oauth_lock: Arc<Mutex<()>>,
-    librespot_cache_override: Option<PathBuf>,
-    ogg_cache: Arc<Mutex<OggMemoryCache>>,
-    ogg_in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     track_cache: Arc<RwLock<HashMap<String, Track>>>,
 }
 
@@ -456,58 +379,7 @@ impl SpotifyProvider {
             refresh_lock: Arc::new(Mutex::new(())),
             hash_refresh_lock: Arc::new(Mutex::new(())),
             last_hash_refresh: Arc::new(AtomicU64::new(0)),
-            librespot_session: Arc::new(Mutex::new(None)),
-            librespot_cooldown_until: Arc::new(AtomicU64::new(0)),
-            librespot_cred_cooldown_until: Arc::new(AtomicU64::new(0)),
-            audio_key_failures: Arc::new(AtomicU32::new(0)),
-            audio_key_cooldown_until: Arc::new(AtomicI64::new(0)),
-            first_audio_key_logged: Arc::new(AtomicBool::new(false)),
-            librespot_oauth_lock: Arc::new(Mutex::new(())),
-            librespot_cache_override: None,
-            ogg_cache: Arc::new(Mutex::new(OggMemoryCache::new(6))),
-            ogg_in_flight: Arc::new(Mutex::new(HashMap::new())),
             track_cache: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_cache_dir_for_test(
-        session: Arc<RwLock<SpotifySessionData>>,
-        cache_dir: PathBuf,
-    ) -> Self {
-        let mut p = Self::new(session);
-        p.librespot_cache_override = Some(cache_dir);
-        p
-    }
-
-    fn librespot_cache_root(&self) -> Result<PathBuf, String> {
-        match &self.librespot_cache_override {
-            Some(p) => {
-                fs::create_dir_all(p)
-                    .map_err(|e| format!("Failed creating test librespot_cache dir: {e}"))?;
-                Ok(p.clone())
-            }
-            None => librespot_cache_dir(),
-        }
-    }
-
-    fn open_librespot_cache(&self) -> Result<LibrespotCache, String> {
-        let dir = self.librespot_cache_root()?;
-        LibrespotCache::new(Some(&dir), None::<&PathBuf>, None::<&PathBuf>, None)
-            .map_err(|e| format!("Failed initializing librespot Cache: {e}"))
-    }
-
-    pub fn load_cached_librespot_credentials(&self) -> Option<Credentials> {
-        let cache = self.open_librespot_cache().ok()?;
-        cache.credentials()
-    }
-
-    pub fn clear_librespot_credentials(&self) {
-        if let Ok(dir) = self.librespot_cache_root() {
-            let cred_path = dir.join("credentials.json");
-            if cred_path.exists() {
-                let _ = fs::remove_file(cred_path);
-            }
         }
     }
 
@@ -527,21 +399,8 @@ impl SpotifyProvider {
                 ..SpotifySessionData::default()
             };
         }
-        {
-            let mut ls = self.librespot_session.lock().await;
-            if let Some(s) = ls.take() {
-                s.shutdown();
-            }
-        }
-        self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-        self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-        self.audio_key_failures.store(0, Ordering::Relaxed);
-        self.audio_key_cooldown_until.store(0, Ordering::Relaxed);
-        self.first_audio_key_logged.store(false, Ordering::Relaxed);
-        self.ogg_cache.lock().await.clear();
-        self.ogg_in_flight.lock().await.clear();
         self.track_cache.write().await.clear();
-        self.clear_librespot_credentials();
+        let _ = cleanup_legacy_spotify_cache();
         clear_spotify_session_file()?;
         if let Ok(wv_dir) = spotify_webview_dir() {
             let _ = fs::remove_dir_all(&wv_dir);
@@ -934,14 +793,274 @@ impl SpotifyProvider {
         Err("SpClient request failed".to_string())
     }
 
+    async fn spotify_write_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        for attempt in 0..3 {
+            let (token, client_tok, app_ver) = self.ensure_valid_token().await?;
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(&token)
+                .header("client-token", &client_tok)
+                .header("app-platform", "WebPlayer")
+                .header("spotify-app-version", &app_ver)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json");
+            if let Some(json_body) = body {
+                req = req.json(json_body);
+            }
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("Spotify write error: {e}"))?;
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                if let Some(app) = self.app_handle.get().cloned() {
+                    if self.refresh_spotify_web_token(app).await.is_ok() {
+                        continue;
+                    }
+                }
+            }
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+                let wait_secs = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(2)
+                    .clamp(1, 10);
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                continue;
+            }
+
+            let txt = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("Spotify HTTP {status}: {txt}"));
+            }
+            if txt.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            return Ok(serde_json::from_str(&txt).unwrap_or(Value::Null));
+        }
+
+        Err("Spotify write request failed after retries".to_string())
+    }
+
+    async fn resolve_spotify_user_id(&self) -> Result<String, String> {
+        {
+            let cur = self.session.read().await;
+            if !cur.user_id.trim().is_empty() {
+                return Ok(cur.user_id.clone());
+            }
+        }
+        let acc = self.fetch_account().await?;
+        if !acc.user_id.trim().is_empty() && acc.user_id != "spotify_user" {
+            return Ok(acc.user_id);
+        }
+        let (token, _, _) = self.ensure_valid_token().await?;
+        let resp = self
+            .http
+            .get("https://api.spotify.com/v1/me")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("Failed resolving Spotify user id: {e}"))?;
+        let val = resp
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("Invalid /v1/me response: {e}"))?;
+        let uid = val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No se pudo determinar el usuario de Spotify".to_string())?
+            .to_string();
+        {
+            let mut guard = self.session.write().await;
+            guard.user_id = uid.clone();
+            let _ = save_spotify_session(&guard);
+        }
+        Ok(uid)
+    }
+
     pub async fn set_like_track(&self, track_id: &str, like: bool) -> Result<(), String> {
-        let clean = track_id
-            .strip_prefix("spotify:track:")
-            .unwrap_or(track_id);
+        let clean = clean_spotify_id(track_id, "spotify:track:")
+            .ok_or_else(|| "ID de canción inválido para Spotify".to_string())?;
+        let encoded = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect::<String>();
+        let api_url = format!("https://api.spotify.com/v1/me/tracks?ids={encoded}");
+        let method = if like {
+            reqwest::Method::PUT
+        } else {
+            reqwest::Method::DELETE
+        };
+
+        if self.spotify_write_request(method, &api_url, None).await.is_ok() {
+            return Ok(());
+        }
+
         let uri = format!("spotify:track:{clean}");
         let op = if like { "addToLibrary" } else { "removeFromLibrary" };
         let _ = self
             .pathfinder_query(op, json!({ "libraryItemUris": [uri] }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        is_public: bool,
+    ) -> Result<Playlist, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("El nombre de la playlist no puede estar vacío".to_string());
+        }
+        let user_id = self.resolve_spotify_user_id().await?;
+        let encoded_uid = url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>();
+        let payload = build_create_playlist_payload(clean_name, description, is_public);
+
+        let primary_url = format!("https://api.spotify.com/v1/users/{encoded_uid}/playlists");
+        let resp_val = match self
+            .spotify_write_request(reqwest::Method::POST, &primary_url, Some(&payload))
+            .await
+        {
+            Ok(v) => v,
+            Err(primary_err) => {
+                match self
+                    .spotify_write_request(
+                        reqwest::Method::POST,
+                        "https://api.spotify.com/v1/me/playlists",
+                        Some(&payload),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let rootlist_url = format!(
+                            "{SPCLIENT_BASE}/playlist/v2/user/{encoded_uid}/rootlist"
+                        );
+                        self.spotify_write_request(
+                            reqwest::Method::POST,
+                            &rootlist_url,
+                            Some(&payload),
+                        )
+                        .await
+                        .map_err(|_| primary_err)?
+                    }
+                }
+            }
+        };
+
+        let pid = resp_val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                resp_val
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(id_from_uri)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| "Spotify no devolvió el ID de la playlist creada".to_string())?;
+
+        let author = self
+            .session
+            .read()
+            .await
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| Some(user_id));
+
+        let thumbnail_url = pick_pf_cover(resp_val.get("images"));
+
+        Ok(Playlist {
+            id: pid.to_string(),
+            title: resp_val
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(clean_name)
+                .to_string(),
+            author,
+            description: description
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            thumbnail_url,
+            track_count: Some(0),
+            duration_text: None,
+            tracks: Vec::new(),
+            continuation: None,
+        })
+    }
+
+    pub async fn add_tracks_to_playlist(
+        &self,
+        playlist_id: &str,
+        track_ids: &[String],
+    ) -> Result<(), String> {
+        let clean_pid = clean_spotify_id(playlist_id, "spotify:playlist:")
+            .ok_or_else(|| "ID de playlist inválido".to_string())?;
+        let batches = build_add_tracks_batches(track_ids);
+        if batches.is_empty() {
+            return Err("No hay canciones válidas de Spotify para añadir".to_string());
+        }
+        let encoded_pid = url::form_urlencoded::byte_serialize(clean_pid.as_bytes()).collect::<String>();
+        let url = format!("https://api.spotify.com/v1/playlists/{encoded_pid}/tracks");
+        for batch in batches {
+            let _ = self
+                .spotify_write_request(reqwest::Method::POST, &url, Some(&batch))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_tracks_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_ids: &[String],
+    ) -> Result<(), String> {
+        let clean_pid = clean_spotify_id(playlist_id, "spotify:playlist:")
+            .ok_or_else(|| "ID de playlist inválido".to_string())?;
+        let batches = build_remove_tracks_batches(track_ids);
+        if batches.is_empty() {
+            return Err("No hay canciones válidas de Spotify para quitar".to_string());
+        }
+        let encoded_pid = url::form_urlencoded::byte_serialize(clean_pid.as_bytes()).collect::<String>();
+        let url = format!("https://api.spotify.com/v1/playlists/{encoded_pid}/tracks");
+        for batch in batches {
+            let _ = self
+                .spotify_write_request(reqwest::Method::DELETE, &url, Some(&batch))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn update_playlist_details(
+        &self,
+        playlist_id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(), String> {
+        let clean_pid = clean_spotify_id(playlist_id, "spotify:playlist:")
+            .ok_or_else(|| "ID de playlist inválido".to_string())?;
+        let payload = build_update_playlist_payload(name, description)?;
+        let encoded_pid = url::form_urlencoded::byte_serialize(clean_pid.as_bytes()).collect::<String>();
+        let url = format!("https://api.spotify.com/v1/playlists/{encoded_pid}");
+        let _ = self
+            .spotify_write_request(reqwest::Method::PUT, &url, Some(&payload))
             .await?;
         Ok(())
     }
@@ -1025,10 +1144,6 @@ impl SpotifyProvider {
             }
         }
 
-        if is_premium {
-            self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-        }
-
         if !user_id.trim().is_empty() && (display_name.is_empty() || avatar_url.is_none()) {
             let encoded = url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>();
             if let Ok(prof) = self
@@ -1095,7 +1210,16 @@ impl SpotifyProvider {
     }
 
     pub async fn get_library_data(&self) -> Result<LibraryData, String> {
+        let session_snapshot = self.session.read().await.clone();
+        let cur_uid = session_snapshot.user_id.trim().to_ascii_lowercase();
+        let cur_name = session_snapshot
+            .account
+            .as_ref()
+            .map(|a| a.name.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
         let mut playlists = Vec::new();
+        let mut editable_playlist_ids = Vec::new();
         let mut liked_albums = Vec::new();
         let mut artists = Vec::new();
 
@@ -1131,6 +1255,36 @@ impl SpotifyProvider {
                     match typename {
                         "Playlist" => {
                             if let Some(m) = parse_pf_playlist_item(data) {
+                                let owner_uri_id = data
+                                    .pointer("/ownerV2/data/uri")
+                                    .and_then(Value::as_str)
+                                    .map(id_from_uri)
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                let owner_username = data
+                                    .pointer("/ownerV2/data/username")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let owner_name = data
+                                    .pointer("/ownerV2/data/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let is_collab = data
+                                    .pointer("/attributes/collaborative")
+                                    .or_else(|| data.get("collaborative"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let owned = is_collab
+                                    || (!cur_uid.is_empty()
+                                        && (owner_uri_id == cur_uid || owner_username == cur_uid))
+                                    || (!cur_name.is_empty() && owner_name == cur_name);
+                                if owned {
+                                    editable_playlist_ids.push(m.id.clone());
+                                }
                                 playlists.push(m);
                             }
                         }
@@ -1161,6 +1315,7 @@ impl SpotifyProvider {
             liked_albums,
             artists,
             history,
+            editable_playlist_ids,
         })
     }
 
@@ -1623,688 +1778,6 @@ impl SpotifyProvider {
         let cur = self.session.read().await;
         cur.is_authenticated() && cur.account.as_ref().is_some_and(|a| a.is_premium)
     }
-
-    pub fn is_librespot_in_cooldown(&self) -> bool {
-        let now = now_secs();
-        self.librespot_cooldown_until.load(Ordering::Relaxed) > now
-            || self.librespot_cred_cooldown_until.load(Ordering::Relaxed) > now
-            || self.is_audio_key_in_cooldown()
-    }
-
-    pub fn is_audio_key_in_cooldown(&self) -> bool {
-        self.audio_key_cooldown_until.load(Ordering::Relaxed) > now_secs() as i64
-    }
-
-    pub fn mark_audio_key_failure(&self) -> (u32, bool) {
-        let count = self.audio_key_failures.fetch_add(1, Ordering::SeqCst) + 1;
-        let tripped = count >= 2;
-        if tripped {
-            let until = (now_secs() as i64).saturating_add(LIBRESPOT_AUDIO_KEY_COOLDOWN_SECS);
-            self.audio_key_cooldown_until.store(until, Ordering::Relaxed);
-            log_internal(
-                "spotify",
-                "librespot audio_key circuit breaker OPEN for 30 minutes after 2 consecutive failures",
-            );
-        }
-        (count, tripped)
-    }
-
-    pub fn mark_audio_key_success(&self) {
-        self.audio_key_failures.store(0, Ordering::Relaxed);
-        self.audio_key_cooldown_until.store(0, Ordering::Relaxed);
-    }
-
-    pub fn is_librespot_cred_cooldown(&self) -> bool {
-        self.librespot_cred_cooldown_until.load(Ordering::Relaxed) > now_secs()
-    }
-
-    fn trigger_librespot_cooldown(&self) {
-        // Brief connect backoff (20s) only on repeated session connection failures — never 5-min global bans
-        self.librespot_cooldown_until
-            .store(now_secs() + 20, Ordering::Relaxed);
-    }
-
-    pub fn trigger_librespot_cred_cooldown(&self) {
-        self.librespot_cred_cooldown_until
-            .store(now_secs() + LIBRESPOT_CRED_COOLDOWN_SECS, Ordering::Relaxed);
-    }
-
-    async fn handle_invalid_librespot_credentials(&self) {
-        self.invalidate_librespot_session().await;
-        self.clear_librespot_credentials();
-        self.trigger_librespot_cred_cooldown();
-    }
-
-    async fn invalidate_librespot_session(&self) {
-        let mut guard = self.librespot_session.lock().await;
-        if let Some(s) = guard.take() {
-            s.shutdown();
-        }
-    }
-
-    async fn track_ogg_lock(&self, track_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.ogg_in_flight.lock().await;
-        if map.len() > 64 {
-            map.retain(|_, lock| Arc::strong_count(lock) > 1);
-        }
-        Arc::clone(
-            map.entry(track_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
-    }
-
-    async fn exchange_pkce_code(
-        &self,
-        code: &str,
-        code_verifier: &str,
-    ) -> Result<(String, Option<String>), String> {
-        let resp = self
-            .http
-            .post("https://accounts.spotify.com/api/token")
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", LIBRESPOT_OAUTH_REDIRECT_URI),
-                ("client_id", LIBRESPOT_OAUTH_CLIENT_ID),
-                ("code_verifier", code_verifier),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("PKCE token exchange request error: {e}"))?;
-
-        let status = resp.status();
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("PKCE token response JSON error: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("PKCE token HTTP {status}: {val}"));
-        }
-
-        let access = val
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Spotify OAuth did not return access_token".to_string())?
-            .to_string();
-        let refresh = val
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
-        Ok((access, refresh))
-    }
-
-    async fn persist_librespot_refresh_token(&self, refresh_tok: Option<String>) {
-        if let Some(rt) = refresh_tok.filter(|s| !s.trim().is_empty()) {
-            let mut guard = self.session.write().await;
-            guard.librespot_refresh_token = Some(rt);
-            let _ = save_spotify_session(&guard);
-        }
-    }
-
-    async fn try_refresh_librespot_oauth(&self) -> Option<String> {
-        let refresh_tok = {
-            self.session
-                .read()
-                .await
-                .librespot_refresh_token
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-        }?;
-
-        let client = OAuthClientBuilder::new(
-            LIBRESPOT_OAUTH_CLIENT_ID,
-            LIBRESPOT_OAUTH_REDIRECT_URI,
-            vec![LIBRESPOT_OAUTH_SCOPE],
-        )
-        .build()
-        .ok()?;
-
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            client.refresh_token_async(&refresh_tok),
-        )
-        .await
-        {
-            Ok(Ok(tok)) if !tok.access_token.trim().is_empty() => {
-                if !tok.refresh_token.trim().is_empty() {
-                    self.persist_librespot_refresh_token(Some(tok.refresh_token)).await;
-                }
-                Some(tok.access_token)
-            }
-            Ok(Err(e)) => {
-                log_internal("spotify", &format!("librespot_oauth refresh failed: {e}"));
-                None
-            }
-            _ => None,
-        }
-    }
-
-    async fn connect_and_cache_credentials(&self, creds: Credentials) -> Result<Session, String> {
-        let cache = self.open_librespot_cache()?;
-        let cfg = SessionConfig::default();
-        let session = Session::new(cfg, Some(cache));
-        session
-            .connect(creds, true)
-            .await
-            .map_err(|e| format!("librespot session connect failed: {e}"))?;
-        Ok(session)
-    }
-
-    async fn authorize_librespot_in_existing_window(
-        &self,
-        win: &WebviewWindow,
-    ) -> Result<Session, String> {
-        let _oauth_guard = self.librespot_oauth_lock.lock().await;
-        if let Some(creds) = self.load_cached_librespot_credentials() {
-            if let Ok(s) = tokio::time::timeout(
-                Duration::from_secs(10),
-                self.connect_and_cache_credentials(creds),
-            )
-            .await
-            .unwrap_or_else(|_| Err("timeout".to_string()))
-            {
-                self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-                return Ok(s);
-            }
-            self.clear_librespot_credentials();
-        }
-
-        let (verifier, challenge, state_token) = generate_pkce_pair();
-        let auth_url_str = build_librespot_pkce_auth_url(&state_token, &challenge);
-        let auth_url = Url::parse(&auth_url_str)
-            .map_err(|e| format!("Invalid librespot OAuth URL: {e}"))?;
-
-        let rx = spawn_oauth_callback_listener(state_token).await?;
-        let _ = win.set_title("Conectar audio HD de Spotify — Sonora");
-        win.navigate(auth_url)
-            .map_err(|e| format!("Failed navigating Spotify login window to OAuth: {e}"))?;
-
-        let code = tokio::time::timeout(Duration::from_secs(90), rx)
-            .await
-            .map_err(|_| "Tiempo agotado autorizando audio HD de Spotify".to_string())?
-            .map_err(|_| "Canal OAuth cerrado".to_string())??;
-
-        let (access_tok, refresh_tok) = self.exchange_pkce_code(&code, &verifier).await?;
-        self.persist_librespot_refresh_token(refresh_tok).await;
-
-        let session = tokio::time::timeout(
-            Duration::from_secs(12),
-            self.connect_and_cache_credentials(Credentials::with_access_token(&access_tok)),
-        )
-        .await
-        .map_err(|_| "librespot OAuth session connect timed out".to_string())??;
-
-        self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-        self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-        log_internal("spotify", "librespot OAuth PKCE succeeded inside existing login window");
-        Ok(session)
-    }
-
-    async fn authorize_librespot_via_webview(&self, app: &AppHandle) -> Result<Session, String> {
-        let _oauth_guard = self.librespot_oauth_lock.lock().await;
-
-        if let Some(creds) = self.load_cached_librespot_credentials() {
-            if let Ok(s) = tokio::time::timeout(
-                Duration::from_secs(10),
-                self.connect_and_cache_credentials(creds),
-            )
-            .await
-            .unwrap_or_else(|_| Err("timeout".to_string()))
-            {
-                self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-                return Ok(s);
-            }
-            self.clear_librespot_credentials();
-        }
-
-        if let Some(old) = app.get_webview_window(LIBRESPOT_OAUTH_WINDOW) {
-            let _ = old.destroy();
-        }
-
-        let data_dir = spotify_webview_dir()?;
-        let (verifier, challenge, state_token) = generate_pkce_pair();
-        let auth_url_str = build_librespot_pkce_auth_url(&state_token, &challenge);
-        let auth_url = Url::parse(&auth_url_str)
-            .map_err(|e| format!("Invalid librespot OAuth URL: {e}"))?;
-
-        let mut rx = spawn_oauth_callback_listener(state_token).await?;
-
-        let (close_tx, mut close_rx) = oneshot::channel::<()>();
-        let close_tx_cell = Arc::new(std::sync::Mutex::new(Some(close_tx)));
-
-        let win = WebviewWindowBuilder::new(
-            app,
-            LIBRESPOT_OAUTH_WINDOW,
-            WebviewUrl::External(auth_url),
-        )
-        .title("Conectar audio HD de Spotify — Sonora")
-        .inner_size(520.0, 700.0)
-        .center()
-        .visible(false)
-        .resizable(true)
-        .data_directory(data_dir)
-        .build()
-        .map_err(|e| format!("Failed opening Spotify OAuth WebView: {e}"))?;
-
-        let close_clone = Arc::clone(&close_tx_cell);
-        win.on_window_event(move |ev| {
-            if let tauri::WindowEvent::Destroyed = ev {
-                if let Some(tx) = close_clone.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-            }
-        });
-
-        // Wait up to 4s silently; if consent confirmation is required, show window once.
-        let code_res: Result<String, String> = tokio::select! {
-            res = &mut rx => match res {
-                Ok(inner) => inner,
-                Err(_) => Err("OAuth callback channel closed".to_string()),
-            },
-            _ = &mut close_rx => Err("Autorización OAuth cancelada por el usuario".to_string()),
-            _ = tokio::time::sleep(Duration::from_secs(4)) => {
-                let _ = win.show();
-                let _ = win.set_focus();
-                tokio::select! {
-                    res = &mut rx => match res {
-                        Ok(inner) => inner,
-                        Err(_) => Err("OAuth callback channel closed".to_string()),
-                    },
-                    _ = &mut close_rx => Err("Autorización OAuth cancelada por el usuario".to_string()),
-                    _ = tokio::time::sleep(Duration::from_secs(90)) => {
-                        Err("Tiempo agotado esperando confirmación de Spotify".to_string())
-                    }
-                }
-            }
-        };
-
-        if let Some(w) = app.get_webview_window(LIBRESPOT_OAUTH_WINDOW) {
-            let _ = w.destroy();
-        }
-
-        let code = match code_res {
-            Ok(c) => c,
-            Err(e) => {
-                self.trigger_librespot_cred_cooldown();
-                return Err(e);
-            }
-        };
-
-        let (access_tok, refresh_tok) = self.exchange_pkce_code(&code, &verifier).await?;
-        self.persist_librespot_refresh_token(refresh_tok).await;
-
-        let session = tokio::time::timeout(
-            Duration::from_secs(12),
-            self.connect_and_cache_credentials(Credentials::with_access_token(&access_tok)),
-        )
-        .await
-        .map_err(|_| "librespot OAuth session connect timed out".to_string())??;
-
-        self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-        self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-        log_internal("spotify", "librespot OAuth PKCE succeeded via spotify_webview");
-        Ok(session)
-    }
-
-    async fn get_or_connect_librespot(&self, force_fresh: bool) -> Result<Session, String> {
-        if force_fresh {
-            self.invalidate_librespot_session().await;
-        }
-        {
-            let guard = self.librespot_session.lock().await;
-            if !force_fresh {
-                if let Some(existing) = guard.as_ref().filter(|s| !s.is_invalid()) {
-                    return Ok(existing.clone());
-                }
-            }
-        }
-
-        // Step A: Connect directly using reusable credentials in librespot_cache/credentials.json (<500ms)
-        if let Some(cached_creds) = self.load_cached_librespot_credentials() {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                self.connect_and_cache_credentials(cached_creds),
-            )
-            .await
-            {
-                Ok(Ok(s)) => {
-                    self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-                    self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-                    *self.librespot_session.lock().await = Some(s.clone());
-                    return Ok(s);
-                }
-                Ok(Err(e)) => {
-                    log_internal("spotify", &format!("Cached librespot credentials failed: {e}"));
-                    if e.contains("INVALID_CREDENTIALS") {
-                        self.clear_librespot_credentials();
-                    } else {
-                        self.trigger_librespot_cooldown();
-                        return Err(e);
-                    }
-                }
-                Err(_) => {
-                    self.trigger_librespot_cooldown();
-                    return Err("librespot connect timed out".to_string());
-                }
-            }
-        }
-
-        if self.is_librespot_cred_cooldown() {
-            return Err("librespot credential cooldown active; falling back".to_string());
-        }
-
-        // Step B1: Fast PKCE refresh token via librespot-oauth 0.8 (no WebView window needed)
-        if let Some(oauth_tok) = self.try_refresh_librespot_oauth().await {
-            match tokio::time::timeout(
-                Duration::from_secs(12),
-                self.connect_and_cache_credentials(Credentials::with_access_token(&oauth_tok)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => {
-                    self.librespot_cooldown_until.store(0, Ordering::Relaxed);
-                    self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
-                    *self.librespot_session.lock().await = Some(s.clone());
-                    return Ok(s);
-                }
-                Ok(Err(e)) => {
-                    log_internal("spotify", &format!("librespot OAuth refresh connect failed: {e}"));
-                    if e.contains("INVALID_CREDENTIALS") {
-                        self.clear_librespot_credentials();
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-
-        // Step B2: PKCE authorization in spotify_webview/ profile (silent first, 1-click consent if needed)
-        let Some(app) = self.app_handle.get().cloned() else {
-            self.trigger_librespot_cred_cooldown();
-            return Err("Sin handle de ventana para OAuth de Spotify".to_string());
-        };
-
-        match self.authorize_librespot_via_webview(&app).await {
-            Ok(s) => {
-                *self.librespot_session.lock().await = Some(s.clone());
-                Ok(s)
-            }
-            Err(e) => {
-                log_internal("spotify", &format!("librespot WebView OAuth failed: {e}"));
-                self.trigger_librespot_cred_cooldown();
-                Err(e)
-            }
-        }
-    }
-
-    async fn collect_track_playback_candidates(
-        session: &Session,
-        primary_spot_id: SpotifyId,
-        track_uri: &SpotifyUri,
-    ) -> Result<Vec<(SpotifyId, Vec<(AudioFileFormat, FileId, &'static str)>, bool)>, String> {
-        let meta = tokio::time::timeout(Duration::from_secs(6), SpotMetaTrack::get(session, track_uri))
-            .await
-            .map_err(|_| "librespot metadata timed out".to_string())?
-            .map_err(|e| format!("librespot metadata error: {e}"))?;
-
-        let country = session.country();
-        let mut out: Vec<(SpotifyId, Vec<(AudioFileFormat, FileId, &'static str)>, bool)> = Vec::new();
-
-        let primary_files = collect_ogg_files(&meta.files);
-        let primary_restricted = is_track_restricted(&meta.restrictions, &country);
-        if !primary_restricted && !primary_files.is_empty() {
-            out.push((primary_spot_id, primary_files.clone(), false));
-        }
-
-        // Check regional/catalogue alternatives using each alternative's own SpotifyId
-        for alt_uri in meta.alternatives.iter().take(6) {
-            if let Ok(Ok(alt_meta)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                SpotMetaTrack::get(session, alt_uri),
-            )
-            .await
-            {
-                if let Ok(alt_spot_id) = SpotifyId::try_from(&alt_meta.id) {
-                    let alt_files = collect_ogg_files(&alt_meta.files);
-                    if !alt_files.is_empty() && !is_track_restricted(&alt_meta.restrictions, &country)
-                    {
-                        out.push((alt_spot_id, alt_files, true));
-                    }
-                }
-            }
-        }
-
-        if out.is_empty() && !primary_files.is_empty() {
-            out.push((primary_spot_id, primary_files, false));
-        }
-
-        if out.is_empty() {
-            return Err("No playable Ogg Vorbis stream".to_string());
-        }
-        Ok(out)
-    }
-
-    /// Resolves decrypted 320 kbps Ogg Vorbis audio bytes via librespot ONLY for verified Premium accounts.
-    pub async fn resolve_premium_ogg_bytes(&self, track_id: &str) -> Result<(Bytes, String), String> {
-        let clean_id = track_id.strip_prefix("spotify:track:").unwrap_or(track_id);
-
-        if let Some(cached) = self.ogg_cache.lock().await.get(clean_id) {
-            return Ok(cached);
-        }
-
-        if !self.is_premium_active().await {
-            return Err("SPOTIFY_FREE_ACCOUNT".to_string());
-        }
-
-        if self.is_librespot_in_cooldown() {
-            return Err("librespot cooldown active; falling back per-track in 0ms".to_string());
-        }
-
-        // Coalesce concurrent Range/retry requests for the same track so librespot downloads once.
-        let track_lock = self.track_ogg_lock(clean_id).await;
-        let _in_flight_guard = track_lock.lock().await;
-
-        if let Some(cached) = self.ogg_cache.lock().await.get(clean_id) {
-            return Ok(cached);
-        }
-        if self.is_librespot_in_cooldown() {
-            return Err("librespot cooldown active; falling back per-track in 0ms".to_string());
-        }
-
-        let spot_id = SpotifyId::from_base62(clean_id)
-            .map_err(|e| format!("Invalid Spotify track id '{clean_id}': {e}"))?;
-        let track_uri = SpotifyUri::Track { id: spot_id };
-
-        let mut last_err = String::new();
-        let mut track_saw_audio_key_error = false;
-
-        for reconnect_attempt in 0..2 {
-            let session = match self.get_or_connect_librespot(reconnect_attempt > 0).await {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-
-            let candidates = match Self::collect_track_playback_candidates(&session, spot_id, &track_uri).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("{e} for {clean_id}");
-                    last_err = msg.clone();
-                    if msg.contains("INVALID_CREDENTIALS") {
-                        self.handle_invalid_librespot_credentials().await;
-                        return Err(msg);
-                    }
-                    if msg.contains("No playable Ogg Vorbis stream") {
-                        return Err(msg);
-                    }
-                    self.invalidate_librespot_session().await;
-                    continue;
-                }
-            };
-
-            let mut need_reconnect = false;
-            for (cand_spot_id, file_formats, from_alternative) in candidates {
-                for (fmt, file_id, badge) in file_formats {
-                    let key_res = tokio::time::timeout(
-                        Duration::from_secs(4),
-                        session.audio_key().request(cand_spot_id, file_id),
-                    )
-                    .await;
-
-                    let key = match key_res {
-                        Ok(Ok(k)) => k,
-                        Ok(Err(e)) => {
-                            let err_str = e.to_string();
-                            last_err = format!("librespot audio key error: {err_str}");
-                            if err_str.contains("audio key error") || err_str.contains("AesKey") {
-                                track_saw_audio_key_error = true;
-                                if !self.first_audio_key_logged.swap(true, Ordering::SeqCst) {
-                                    let user_type = session
-                                        .get_user_attribute("type")
-                                        .unwrap_or_else(|| "unknown".to_string());
-                                    let country = session.country();
-                                    log_internal(
-                                        "spotify",
-                                        &format!(
-                                            "AudioKey diagnostic: user_type={user_type} country={country} format={fmt:?} from_alternative={from_alternative} track={clean_id} err={err_str}"
-                                        ),
-                                    );
-                                }
-                                // Try next quality (320->160->96) or alternative track without disconnecting socket
-                                continue;
-                            }
-                            need_reconnect = true;
-                            break;
-                        }
-                        Err(_) => {
-                            last_err = "librespot audio key timed out".to_string();
-                            need_reconnect = true;
-                            break;
-                        }
-                    };
-
-                    let audio_file = match tokio::time::timeout(
-                        Duration::from_secs(8),
-                        AudioFile::open(&session, file_id, 512 * 1024),
-                    )
-                    .await
-                    {
-                        Ok(Ok(f)) => f,
-                        Ok(Err(e)) => {
-                            last_err = format!("librespot AudioFile open error: {e}");
-                            continue;
-                        }
-                        Err(_) => {
-                            last_err = "librespot AudioFile open timed out".to_string();
-                            continue;
-                        }
-                    };
-
-                    if let Ok(ctrl) = audio_file.get_stream_loader_controller() {
-                        ctrl.set_stream_mode();
-                    }
-
-                    let decode_fut = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
-                        let mut decrypted = AudioDecrypt::new(Some(key), audio_file);
-                        let mut raw = Vec::with_capacity(4 * 1024 * 1024);
-                        let mut buf = vec![0u8; 256 * 1024];
-                        loop {
-                            match decrypted.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => raw.extend_from_slice(&buf[..n]),
-                                Err(e) => return Err(format!("Error decrypting Spotify OGG stream: {e}")),
-                            }
-                        }
-                        extract_ogg_payload(&raw)
-                    });
-
-                    match tokio::time::timeout(Duration::from_secs(25), decode_fut).await {
-                        Ok(Ok(Ok(b))) if !b.is_empty() => {
-                            self.mark_audio_key_success();
-                            let badge_str = badge.to_string();
-                            self.ogg_cache
-                                .lock()
-                                .await
-                                .insert(clean_id.to_string(), b.clone(), badge_str.clone());
-                            return Ok((b, badge_str));
-                        }
-                        Ok(Ok(Ok(_))) => {
-                            last_err = "Empty decrypted Spotify OGG stream".to_string();
-                        }
-                        Ok(Ok(Err(e))) => {
-                            last_err = e;
-                        }
-                        Ok(Err(e)) => {
-                            last_err = format!("librespot decode task panicked: {e}");
-                        }
-                        Err(_) => {
-                            last_err = format!("librespot stream download timed out for {clean_id}");
-                        }
-                    }
-                }
-                if need_reconnect {
-                    break;
-                }
-            }
-
-            if need_reconnect {
-                self.invalidate_librespot_session().await;
-                continue;
-            }
-            break;
-        }
-
-        if track_saw_audio_key_error {
-            self.mark_audio_key_failure();
-        }
-
-        Err(last_err)
-    }
-}
-
-fn collect_ogg_files(files: &AudioFiles) -> Vec<(AudioFileFormat, FileId, &'static str)> {
-    let mut out = Vec::new();
-    for (fmt, label) in [
-        (AudioFileFormat::OGG_VORBIS_320, "320k OGG"),
-        (AudioFileFormat::OGG_VORBIS_160, "160k OGG"),
-        (AudioFileFormat::OGG_VORBIS_96, "96k OGG"),
-    ] {
-        if let Some(fid) = files.get(&fmt) {
-            out.push((fmt, *fid, label));
-        }
-    }
-    out
-}
-
-fn is_track_restricted(restrictions: &Restrictions, country: &str) -> bool {
-    if country.trim().is_empty() {
-        return false;
-    }
-    let code = country.to_ascii_uppercase();
-    for r in restrictions.iter() {
-        let applies_to_premium = r.catalogue_strs.iter().any(|s| s.eq_ignore_ascii_case("premium"))
-            || r.catalogues.iter().any(|c| format!("{c:?}").to_ascii_lowercase().contains("premium"));
-        if !applies_to_premium && !r.catalogue_strs.is_empty() {
-            continue;
-        }
-        if let Some(ref forbidden) = r.countries_forbidden {
-            if forbidden.iter().any(|c| c.eq_ignore_ascii_case(&code)) {
-                return true;
-            }
-        }
-        if let Some(ref allowed) = r.countries_allowed {
-            if !allowed.is_empty() && !allowed.iter().any(|c| c.eq_ignore_ascii_case(&code)) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 impl MusicProvider for SpotifyProvider {
@@ -2740,11 +2213,8 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
             account: Some(fallback_acc.clone()),
             user_id: latest.username.unwrap_or_default(),
             needs_cookie_clear: false,
-            librespot_refresh_token: None,
         };
 
-        provider_task.librespot_cooldown_until.store(0, Ordering::Relaxed);
-        provider_task.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
         *provider_task.session.write().await = data.clone();
         let _ = save_spotify_session(&data);
 
@@ -2778,7 +2248,6 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
                 is_premium: acc_session.is_premium,
                 plan_label: acc_session.plan_label.clone(),
             };
-            let is_prem_user = acc_session.is_premium;
             let _ = app_task.emit("provider:auth_changed", acc_session);
             let _ = app_task.emit(
                 "auth:changed",
@@ -2788,15 +2257,6 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
                 },
             );
 
-            // Reuse already-authenticated spotify-login window for one-time librespot PKCE OAuth on Premium
-            if is_prem_user {
-                if let Some(w) = app_task.get_webview_window(SPOTIFY_LOGIN_WINDOW) {
-                    if let Ok(ls_session) = provider_task.authorize_librespot_in_existing_window(&w).await {
-                        *provider_task.librespot_session.lock().await = Some(ls_session);
-                    }
-                }
-            }
-
             if let Some(w) = app_task.get_webview_window(SPOTIFY_LOGIN_WINDOW) {
                 let _ = w.destroy();
             }
@@ -2804,6 +2264,68 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
     });
 
     Ok(())
+}
+
+fn clean_spotify_id<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let trimmed = raw.trim().strip_prefix(prefix).unwrap_or(raw.trim());
+    if trimmed.is_empty()
+        || trimmed.contains(':')
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub fn build_spotify_track_uris(track_ids: &[String]) -> Vec<String> {
+    track_ids
+        .iter()
+        .filter_map(|id| clean_spotify_id(id, "spotify:track:"))
+        .map(|clean| format!("spotify:track:{clean}"))
+        .collect()
+}
+
+pub fn build_create_playlist_payload(
+    name: &str,
+    description: Option<&str>,
+    is_public: bool,
+) -> Value {
+    json!({
+        "name": name.trim(),
+        "description": description.unwrap_or("").trim(),
+        "public": is_public
+    })
+}
+
+pub fn build_add_tracks_batches(track_ids: &[String]) -> Vec<Value> {
+    let uris = build_spotify_track_uris(track_ids);
+    uris.chunks(100)
+        .map(|chunk| json!({ "uris": chunk }))
+        .collect()
+}
+
+pub fn build_remove_tracks_batches(track_ids: &[String]) -> Vec<Value> {
+    let uris = build_spotify_track_uris(track_ids);
+    uris.chunks(100)
+        .map(|chunk| {
+            let tracks: Vec<Value> = chunk.iter().map(|u| json!({ "uri": u })).collect();
+            json!({ "tracks": tracks })
+        })
+        .collect()
+}
+
+pub fn build_update_playlist_payload(
+    name: &str,
+    description: Option<&str>,
+) -> Result<Value, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("El nombre de la playlist no puede estar vacío".to_string());
+    }
+    Ok(json!({
+        "name": clean,
+        "description": description.unwrap_or("").trim()
+    }))
 }
 
 fn id_from_uri(uri: &str) -> String {
@@ -2848,7 +2370,7 @@ fn format_duration_ms(ms: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-fn parse_pf_track(v: &Value, is_premium: bool) -> Option<Track> {
+fn parse_pf_track(v: &Value, _is_premium: bool) -> Option<Track> {
     let uri = v.get("uri").and_then(|u| u.as_str())?;
     if !uri.contains(":track:") {
         return None;
@@ -2896,11 +2418,7 @@ fn parse_pf_track(v: &Value, is_premium: bool) -> Option<Track> {
         provider: ProviderKind::Spotify,
         provider_uri: uri.to_string(),
         isrc: None,
-        quality_badge: Some(if is_premium {
-            "320k OGG".to_string()
-        } else {
-            "160k OPUS".to_string()
-        }),
+        quality_badge: Some("160K OPUS".to_string()),
     })
 }
 
@@ -3041,14 +2559,6 @@ fn build_fetch_playlist_variables(uri: &str, offset: usize, limit: usize) -> Val
     })
 }
 
-fn extract_ogg_payload(raw: &[u8]) -> Result<Bytes, String> {
-    // Spotify OGG files prepend a 167-byte (0xa7) proprietary header before the OggS container magic.
-    let Some(ogg_start) = raw.windows(4).take(512).position(|w| w == b"OggS") else {
-        return Err("Decrypted Spotify stream did not contain OggS header".to_string());
-    };
-    Ok(Bytes::from(raw[ogg_start..].to_vec()))
-}
-
 fn extract_pathfinder_hashes(js: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(re) = Regex::new(r#""([a-zA-Z0-9_-]+)"\s*,\s*"(?:query|mutation)"\s*,\s*"([a-f0-9]{64})""#) else {
@@ -3060,109 +2570,6 @@ fn extract_pathfinder_hashes(js: &str) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn random_urlsafe_token(len_bytes: usize) -> String {
-    let mut raw = Vec::with_capacity(len_bytes);
-    while raw.len() < len_bytes {
-        let h = RandomState::new().build_hasher().finish().to_le_bytes();
-        raw.extend_from_slice(&h);
-    }
-    raw.truncate(len_bytes);
-    URL_SAFE_NO_PAD.encode(raw)
-}
-
-fn generate_pkce_pair() -> (String, String, String) {
-    let verifier = random_urlsafe_token(48);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random_urlsafe_token(16);
-    (verifier, challenge, state)
-}
-
-pub fn build_librespot_pkce_auth_url(state: &str, code_challenge: &str) -> String {
-    let mut url = Url::parse("https://accounts.spotify.com/authorize").expect("valid auth base");
-    url.query_pairs_mut()
-        .append_pair("client_id", LIBRESPOT_OAUTH_CLIENT_ID)
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", LIBRESPOT_OAUTH_REDIRECT_URI)
-        .append_pair("scope", LIBRESPOT_OAUTH_SCOPE)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("code_challenge", code_challenge)
-        .append_pair("state", state);
-    url.to_string()
-}
-
-async fn spawn_oauth_callback_listener(
-    expected_state: String,
-) -> Result<oneshot::Receiver<Result<String, String>>, String> {
-    let listener = TcpListener::bind(LIBRESPOT_OAUTH_BIND_ADDR)
-        .await
-        .map_err(|e| format!("No se pudo abrir callback OAuth en {LIBRESPOT_OAUTH_BIND_ADDR}: {e}"))?;
-    let (tx, rx) = oneshot::channel::<Result<String, String>>();
-
-    tokio::spawn(async move {
-        let mut sender = Some(tx);
-        for _ in 0..8 {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let mut buf = vec![0u8; 4096];
-            let Ok(n) = stream.read(&mut buf).await else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req_txt = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_txt.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            if !path.starts_with("/login") {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
-
-            let html = "<!doctype html><html><body style=\"background:#0b0b0e;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\"><p>Conectado. Cerrando...</p><script>window.close();</script></body></html>";
-            let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            let _ = stream.write_all(http_resp.as_bytes()).await;
-
-            let full = format!("http://127.0.0.1:8898{path}");
-            let parsed_res = Url::parse(&full)
-                .map_err(|e| format!("Invalid callback URL: {e}"))
-                .and_then(|u| {
-                    let mut code_opt = None;
-                    let mut state_opt = None;
-                    let mut err_opt = None;
-                    for (k, v) in u.query_pairs() {
-                        match k.as_ref() {
-                            "code" => code_opt = Some(v.into_owned()),
-                            "state" => state_opt = Some(v.into_owned()),
-                            "error" => err_opt = Some(v.into_owned()),
-                            _ => {}
-                        }
-                    }
-                    if let Some(err) = err_opt {
-                        return Err(format!("Spotify OAuth error: {err}"));
-                    }
-                    if state_opt.as_deref() != Some(expected_state.as_str()) {
-                        return Err("Spotify OAuth state mismatch".to_string());
-                    }
-                    code_opt.ok_or_else(|| "Spotify OAuth callback missing code".to_string())
-                });
-
-            if let Some(s) = sender.take() {
-                let _ = s.send(parsed_res);
-            }
-            break;
-        }
-    });
-
-    Ok(rx)
 }
 
 fn now_secs() -> u64 {
@@ -3211,11 +2618,11 @@ mod tests {
 
         let tr_prem = parse_pf_track(&sample, true).expect("track should parse");
         assert_eq!(tr_prem.id, "4cOdK2wGLETKBW3PvgPWqT");
-        assert_eq!(tr_prem.quality_badge.as_deref(), Some("320k OGG"));
+        assert_eq!(tr_prem.quality_badge.as_deref(), Some("160K OPUS"));
         assert_eq!(tr_prem.duration_seconds, Some(213));
 
         let tr_free = parse_pf_track(&sample, false).expect("track should parse");
-        assert_eq!(tr_free.quality_badge.as_deref(), Some("160k OPUS"));
+        assert_eq!(tr_free.quality_badge.as_deref(), Some("160K OPUS"));
     }
 
     #[test]
@@ -3244,17 +2651,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_ogg_payload_strips_spotify_header_and_rejects_corrupt_data() {
-        let mut valid = vec![0xAAu8; 167];
-        valid.extend_from_slice(b"OggS\x00\x02rest");
-        let out = extract_ogg_payload(&valid).expect("should find OggS magic");
-        assert!(out.starts_with(b"OggS"));
-
-        let corrupt = vec![0xBBu8; 300];
-        assert!(extract_ogg_payload(&corrupt).is_err());
-    }
-
-    #[test]
     fn detects_spotify_free_vs_premium_products() {
         assert!(detect_spotify_product_is_premium("premium"));
         assert!(detect_spotify_product_is_premium("Premium Duo"));
@@ -3265,89 +2661,33 @@ mod tests {
     }
 
     #[test]
-    fn pkce_auth_url_contains_streaming_scope_and_loopback_redirect() {
-        let (verifier, challenge, state) = generate_pkce_pair();
-        assert!(verifier.len() >= 43);
-        let url = build_librespot_pkce_auth_url(&state, &challenge);
-        assert!(url.starts_with("https://accounts.spotify.com/authorize?"));
-        assert!(url.contains(LIBRESPOT_OAUTH_CLIENT_ID));
-        assert!(url.contains("scope=streaming"));
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains(&format!("state={state}")));
-    }
+    fn builds_create_update_and_batched_100_track_playlist_payloads() {
+        let create_payload = build_create_playlist_payload("  Entrenar  ", Some("  Gym  "), false);
+        assert_eq!(create_payload["name"], "Entrenar");
+        assert_eq!(create_payload["description"], "Gym");
+        assert_eq!(create_payload["public"], false);
 
-    #[test]
-    fn librespot_cache_saves_loads_clears_and_respects_invalid_credentials_cooldown() {
-        let tmp = std::env::temp_dir().join(format!(
-            "sonora_librespot_cache_test_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let sess = Arc::new(RwLock::new(SpotifySessionData::default()));
-        let provider = SpotifyProvider::with_cache_dir_for_test(sess, tmp.clone());
+        // 205 tracks -> 3 batches of 100, 100, 5 with strict spotify:track:{id} URIs, skipping invalid IDs
+        let mut ids: Vec<String> = (0..205).map(|i| format!("trackId{i:04}")).collect();
+        ids.push("bad:colon:id".to_string());
+        ids.push("   ".to_string());
+        let add_batches = build_add_tracks_batches(&ids);
+        assert_eq!(add_batches.len(), 3);
+        assert_eq!(add_batches[0]["uris"].as_array().unwrap().len(), 100);
+        assert_eq!(add_batches[0]["uris"][0], "spotify:track:trackId0000");
+        assert_eq!(add_batches[1]["uris"].as_array().unwrap().len(), 100);
+        assert_eq!(add_batches[2]["uris"].as_array().unwrap().len(), 5);
 
-        assert!(provider.load_cached_librespot_credentials().is_none());
+        let rm_batches = build_remove_tracks_batches(&[
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+            "7ouMYWpwJ422jRcDASZB7P".to_string(),
+        ]);
+        assert_eq!(rm_batches.len(), 1);
+        assert_eq!(rm_batches[0]["tracks"][0]["uri"], "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(rm_batches[0]["tracks"][1]["uri"], "spotify:track:7ouMYWpwJ422jRcDASZB7P");
 
-        let cache = provider.open_librespot_cache().expect("cache dir should init");
-        let creds = Credentials::with_password("test_user", "reusable_blob");
-        cache.save_credentials(&creds);
-
-        let loaded = provider
-            .load_cached_librespot_credentials()
-            .expect("cached credentials should reload");
-        assert_eq!(loaded.username.as_deref(), Some("test_user"));
-
-        // Simulating INVALID_CREDENTIALS wipe + cooldown lock
-        provider.clear_librespot_credentials();
-        provider.trigger_librespot_cred_cooldown();
-        assert!(provider.load_cached_librespot_credentials().is_none());
-        assert!(provider.is_librespot_cred_cooldown());
-        assert!(provider.is_librespot_in_cooldown());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    async fn audio_key_circuit_breaker_activates_after_two_consecutive_failures_and_skips_third() {
-        let sess = Arc::new(RwLock::new(SpotifySessionData {
-            access_token: "web_tok".to_string(),
-            client_token: "cli_tok".to_string(),
-            expires_at: now_secs() + 3600,
-            account: Some(UserAccount {
-                name: "Prem".to_string(),
-                handle: None,
-                avatar_url: None,
-                is_premium: true,
-                plan_label: "Premium".to_string(),
-            }),
-            ..Default::default()
-        }));
-        let provider = SpotifyProvider::new(sess);
-
-        assert!(!provider.is_audio_key_in_cooldown());
-        let (c1, t1) = provider.mark_audio_key_failure();
-        assert_eq!(c1, 1);
-        assert!(!t1);
-        assert!(!provider.is_audio_key_in_cooldown());
-
-        // Second consecutive failure opens 30-min circuit breaker
-        let (c2, t2) = provider.mark_audio_key_failure();
-        assert_eq!(c2, 2);
-        assert!(t2);
-        assert!(provider.is_audio_key_in_cooldown());
-        assert!(provider.is_librespot_in_cooldown());
-
-        // Third attempt resolves in 0ms without invoking librespot
-        let t0 = std::time::Instant::now();
-        let res = provider.resolve_premium_ogg_bytes("4cOdK2wGLETKBW3PvgPWqT").await;
-        assert!(res.is_err());
-        assert!(t0.elapsed() < Duration::from_millis(50));
-
-        // Reset on success
-        provider.mark_audio_key_success();
-        assert!(!provider.is_audio_key_in_cooldown());
-        assert_eq!(provider.audio_key_failures.load(Ordering::Relaxed), 0);
+        let upd = build_update_playlist_payload("Nuevo Título", Some("Nueva desc")).expect("valid");
+        assert_eq!(upd["name"], "Nuevo Título");
+        assert!(build_update_playlist_payload("   ", None).is_err());
     }
 }

@@ -160,6 +160,16 @@ export interface LibraryData {
   likedAlbums: MediaItem[];
   artists: MediaItem[];
   history: Track[];
+  editablePlaylistIds?: string[];
+}
+
+export interface AudioVersionCandidate {
+  source: "youtube" | "soundcloud";
+  resolvedId: string;
+  title: string;
+  artist: string;
+  durationSecs: number | null;
+  thumbnailUrl: string;
 }
 
 export type AudioQuality = "high" | "medium" | "low";

@@ -22,6 +22,7 @@ let trackHasSeeked = false;
 let playbackReportedForTrackId: string | null = null;
 let completedRecordedForTrackId: string | null = null;
 let prefetchedNextForTrackId: string | null = null;
+let consecutiveUnavailableSkips = 0;
 
 function sendTasteSignal(kind: TasteSignalKind, track: Track) {
   void api.tasteRecordSignal({
@@ -176,6 +177,48 @@ function streamKeyForTrack(track: Track): string {
   return track.id;
 }
 
+function collectUpcomingTracks(state: PlayerState, maxCount = 3): Track[] {
+  const { queue, currentIndex, repeat } = state;
+  if (queue.length === 0 || currentIndex === null || repeat === "one") return [];
+  const nextIdx = resolveNextQueueIndex(state);
+  if (nextIdx === null) return [];
+
+  const result: Track[] = [];
+  const seen = new Set<string>([queue[currentIndex]?.id ?? ""]);
+
+  const pushTrack = (idx: number) => {
+    const tr = queue[idx];
+    if (tr && !seen.has(tr.id) && !shouldUseAppleDrm(tr)) {
+      seen.add(tr.id);
+      result.push(tr);
+    }
+  };
+
+  pushTrack(nextIdx);
+  if (!state.shuffle) {
+    for (let offset = 1; result.length < maxCount && offset < queue.length; offset++) {
+      const candidateIdx = currentIndex + 1 + offset;
+      if (candidateIdx < queue.length) {
+        pushTrack(candidateIdx);
+      } else if (repeat === "all") {
+        pushTrack(candidateIdx % queue.length);
+      }
+    }
+  } else {
+    for (let i = 0; i < queue.length && result.length < maxCount; i++) {
+      pushTrack(i);
+    }
+  }
+  return result.slice(0, maxCount);
+}
+
+function dispatchUpcomingPrefetch(state: PlayerState) {
+  const upcoming = collectUpcomingTracks(state, 3);
+  if (upcoming.length === 0) return;
+  void api.prefetchUpcomingTracks(upcoming);
+  audioEngine.preloadStandby(streamKeyForTrack(upcoming[0]));
+}
+
 function shouldUseAppleDrm(track: Track): boolean {
   if (useOfflineStore.getState().downloadedIds.has(track.id)) {
     return false;
@@ -303,14 +346,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           checkPlaybackMilestones(tr, ct, get().duration);
           if (ct >= 2 && prefetchedNextForTrackId !== tr.id) {
             prefetchedNextForTrackId = tr.id;
-            const nextIdx = resolveNextQueueIndex(get());
-            if (nextIdx !== null) {
-              const nextTrack = get().queue[nextIdx];
-              if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
-                void api.prefetchTrack(nextTrack.id);
-                audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
-              }
-            }
+            dispatchUpcomingPrefetch(get());
           }
         }
       },
@@ -366,14 +402,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           checkPlaybackMilestones(tr, ct, get().duration);
           if (ct >= 2 && prefetchedNextForTrackId !== tr.id) {
             prefetchedNextForTrackId = tr.id;
-            const nextIdx = resolveNextQueueIndex(get());
-            if (nextIdx !== null) {
-              const nextTrack = get().queue[nextIdx];
-              if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
-                void api.prefetchTrack(nextTrack.id);
-                audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
-              }
-            }
+            dispatchUpcomingPrefetch(get());
           }
         }
       },
@@ -389,6 +418,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       },
       onPlayingChange: (playing) => {
         if (applePlayer.isActive()) return;
+        if (playing) {
+          consecutiveUnavailableSkips = 0;
+        }
         set({ isPlaying: playing, loadingTrackId: null });
         const tr = get().currentTrack();
         syncSystemPlayback(tr, playing, audioEngine.getCurrentTime(), get().duration, true);
@@ -409,13 +441,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       },
       onPrefetchThreshold: () => {
         if (applePlayer.isActive()) return;
-        const nextIdx = resolveNextQueueIndex(get());
-        if (nextIdx === null) return;
-        const nextTrack = get().queue[nextIdx];
-        if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
-          void api.prefetchTrack(nextTrack.id);
-          audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
-        }
+        dispatchUpcomingPrefetch(get());
       },
       onAutoMixTrigger: () => {
         if (applePlayer.isActive()) return;
@@ -434,7 +460,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         }
       },
       onMixStateChange: (mixing) => set({ isMixing: mixing }),
-      onError: () => {
+      onError: (_msg, unavailable = false) => {
+        if (unavailable) {
+          consecutiveUnavailableSkips += 1;
+          useUiStore.getState().showToast("No disponible para reproducir");
+          set({ loadingTrackId: null });
+          if (consecutiveUnavailableSkips < 3 && get().queue.length > 1) {
+            void get().next(false);
+            return;
+          }
+          set({ playbackError: "No disponible para reproducir", isPlaying: false });
+          return;
+        }
         const msg = "No se pudo reproducir esta canción";
         set({ playbackError: msg, loadingTrackId: null });
         useUiStore.getState().showToast(msg);
@@ -597,6 +634,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     playbackReportedForTrackId = null;
     completedRecordedForTrackId = null;
     prefetchedNextForTrackId = null;
+    if (list !== undefined) {
+      consecutiveUnavailableSkips = 0;
+    }
 
     pendingSwapTargetIndex = null;
     let nextQueue = list && list.length > 0 ? [...list] : [track];
@@ -614,22 +654,20 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const offlineMeta = useOfflineStore
       .getState()
       .tracks.find((t) => t.id === track.id);
-    const initialBadge =
-      offlineMeta?.qualityBadge ??
-      track.qualityBadge ??
-      (prov === "spotify"
-        ? useLibraryStore.getState().allStatuses.spotify.account?.isPremium
-          ? "320k OGG"
-          : "160k OPUS"
-        : prov === "apple"
-          ? useLibraryStore.getState().allStatuses.apple.account?.isPremium
-            ? "256k AAC"
-            : "160k OPUS"
-          : prov === "soundcloud"
-            ? useLibraryStore.getState().allStatuses.soundcloud.account?.isPremium
+    const initialBadge = offlineMeta
+      ? "OFFLINE"
+      : (track.qualityBadge ??
+        (prov === "spotify"
+          ? "160K OPUS"
+          : prov === "apple"
+            ? useLibraryStore.getState().allStatuses.apple.account?.isPremium
               ? "256K AAC"
-              : "128K MP3"
-            : null);
+              : "160K OPUS"
+            : prov === "soundcloud"
+              ? useLibraryStore.getState().allStatuses.soundcloud.account?.isPremium
+                ? "256K AAC"
+                : "128K MP3"
+              : null));
 
     set({
       queue: nextQueue,
@@ -682,6 +720,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
 
       syncSystemPlayback(track, true, 0, track.durationSeconds ?? 0, true);
+      if (nextQueue.length > 1) {
+        dispatchUpcomingPrefetch(get());
+      }
       if (!track.durationSeconds && prov === "youtube") {
         void api
           .getTrackDuration(track.id)
@@ -692,9 +733,21 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           })
           .catch(() => {});
       }
-    } catch {
+    } catch (err) {
       if (get().currentTrack()?.id !== track.id) return;
-      const msg = "No se pudo reproducir esta canción";
+      const isUnavailable = err instanceof Error && err.message === "TRACK_UNAVAILABLE";
+      if (isUnavailable) {
+        consecutiveUnavailableSkips += 1;
+        useUiStore.getState().showToast("No disponible para reproducir");
+        set({ loadingTrackId: null });
+        if (consecutiveUnavailableSkips < 3 && get().queue.length > 1) {
+          void get().next(false);
+          return;
+        }
+      }
+      const msg = isUnavailable
+        ? "No disponible para reproducir"
+        : "No se pudo reproducir esta canción";
       set({ loadingTrackId: null, playbackError: msg });
       useUiStore.getState().showToast(msg);
     }

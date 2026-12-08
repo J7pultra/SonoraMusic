@@ -248,7 +248,7 @@ pub fn extract_client_id_from_js(js: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-fn extract_script_urls(html: &str) -> Vec<String> {
+pub fn extract_script_urls(html: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[^\s"'<>]+\.js"#)
@@ -315,7 +315,7 @@ fn detect_is_premium(me: &Value) -> (bool, String) {
     (false, "Free".to_string())
 }
 
-fn parse_transcodings(v: &Value) -> Vec<SoundCloudTranscoding> {
+pub fn parse_transcodings(v: &Value) -> Vec<SoundCloudTranscoding> {
     let Some(arr) = v
         .get("media")
         .and_then(|m| m.get("transcodings"))
@@ -1140,6 +1140,7 @@ impl SoundCloudProvider {
             liked_albums: Vec::new(),
             artists: Vec::new(),
             history: history_res.unwrap_or_default(),
+            editable_playlist_ids: Vec::new(),
         })
     }
 
