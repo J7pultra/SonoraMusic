@@ -217,44 +217,102 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
         return;
     };
 
+    if let Some(effective_url) = warm_remote_prefetch(
+        &state,
+        &ytm_key,
+        &url,
+        mime_type,
+        content_length,
+        &user_agent,
+        &extra_headers,
+        is_web,
+    )
+    .await
+    {
+        if effective_url != url && is_ytm_auth {
+            state.resolver.update_cached_url(&video_id, effective_url).await;
+        }
+    }
+}
+
+pub async fn prefetch_bridge_track(state: AudioProxyState, query: BridgeTrackQuery) {
+    if state.offline.has_track(&query.track_id).await {
+        return;
+    }
+    let cache_key = query.cache_key();
+    if state.cache.get_cached(&cache_key).await.is_some()
+        || state.cache.get_prefetch(&cache_key).await.is_some()
+    {
+        return;
+    }
+
+    if let Ok(ResolvedBridgeStream::RemoteUrl {
+        url,
+        mime_type,
+        content_length,
+        user_agent,
+        extra_headers,
+        ..
+    }) = state.bridge.resolve_audio_for_query(&query, false).await
+    {
+        let _ = warm_remote_prefetch(
+            &state,
+            &cache_key,
+            &url,
+            mime_type,
+            content_length,
+            &user_agent,
+            &extra_headers,
+            false,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn warm_remote_prefetch(
+    state: &AudioProxyState,
+    cache_key: &str,
+    url: &str,
+    mime_type: String,
+    content_length: Option<u64>,
+    user_agent: &str,
+    extra_headers: &HashMap<String, String>,
+    is_web: bool,
+) -> Option<String> {
     let range_end = match content_length {
         Some(total) if total > 0 && (total as usize) <= PREFETCH_BYTES => total - 1,
         _ => (PREFETCH_BYTES - 1) as u64,
     };
 
     let range_str = format!("bytes=0-{range_end}");
-    let resp = match send_url_with_alr_headers(
+    let (resp, effective_url) = match send_url_with_alr_headers(
         &state.http,
         &state.http1,
-        &url,
-        &user_agent,
-        &extra_headers,
+        url,
+        user_agent,
+        extra_headers,
         is_web,
         Some(&range_str),
     )
     .await
     {
-        Ok((r, effective_url)) if r.status().is_success() => {
-            if effective_url != url && is_ytm_auth {
-                state.resolver.update_cached_url(&video_id, effective_url).await;
-            }
-            r
-        }
-        _ => return,
+        Ok((r, effective_url)) if r.status().is_success() => (r, effective_url),
+        _ => return None,
     };
 
     let bytes = match resp.bytes().await {
         Ok(b) if !b.is_empty() => b,
-        _ => return,
+        _ => return None,
     };
 
     if let Some(total) = content_length {
         if bytes.len() as u64 >= total {
-            let part_p = state.cache.part_path(&ytm_key);
+            let part_p = state.cache.part_path(cache_key);
             if let Ok(mut f) = File::create(&part_p).await {
                 if f.write_all(&bytes).await.is_ok() && f.flush().await.is_ok() {
-                    let _ = state.cache.commit_part(&ytm_key, &part_p, &mime_type).await;
-                    return;
+                    let _ = state.cache.commit_part(cache_key, &part_p, &mime_type).await;
+                    return Some(effective_url);
                 }
             }
         }
@@ -263,7 +321,7 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
     state
         .cache
         .put_prefetch(
-            &ytm_key,
+            cache_key,
             PrefetchChunk {
                 bytes,
                 mime_type,
@@ -271,6 +329,8 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
             },
         )
         .await;
+
+    Some(effective_url)
 }
 
 fn quality_badge_from_mime(mime_type: &str, bitrate_kbps: u64) -> String {
@@ -379,7 +439,7 @@ fn log_stream_timing(
     log_internal(
         "stream",
         &format!(
-            "[stream] provider={provider} id={id} source={source} match_ms={match_ms} resolve_ms={resolve_ms} first_byte_ms={first_byte_ms}"
+            "provider={provider} id={id} source={source} match_ms={match_ms} resolve_ms={resolve_ms} first_byte_ms={first_byte_ms}"
         ),
     );
 }
@@ -506,7 +566,7 @@ async fn serve_bridge_stream(
             ..
         } => {
             state.record_quality(cache_key, &quality_badge).await;
-            let resp = serve_remote_url_resilient(
+            let remote_fut = serve_remote_url_resilient(
                 state,
                 cache_key,
                 &url,
@@ -518,8 +578,19 @@ async fn serve_bridge_stream(
                 &quality_badge,
                 range_hdr,
                 is_head,
-            )
-            .await;
+            );
+
+            let resp = if source_label == "bridge_l1" {
+                match tokio::time::timeout(Duration::from_secs(8), remote_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        state.bridge.trip_client_breaker("WEB_REMIX", "upstream_timeout_8s");
+                        Err(StatusCode::GATEWAY_TIMEOUT)
+                    }
+                }
+            } else {
+                remote_fut.await
+            };
 
             match resp {
                 Ok(r) => {
@@ -534,7 +605,10 @@ async fn serve_bridge_stream(
                     r
                 }
                 Err(_) => {
-                    // Upstream returned 403/410/0-bytes/HTML: force Level 2 yt-dlp fallback before giving up
+                    // Upstream returned 403/410/0-bytes/HTML or timed out: trip WEB_REMIX if bridge_l1 & force Level 2 yt-dlp
+                    if source_label == "bridge_l1" {
+                        state.bridge.trip_client_breaker("WEB_REMIX", "upstream_error");
+                    }
                     state.bridge.invalidate_video(&video_id).await;
                     let allow_pipe = !is_head && is_pipeable_range(range_hdr);
                     match state.bridge.resolve_video_audio(&video_id, Some(cache_key), true, allow_pipe).await {
@@ -1016,6 +1090,14 @@ async fn handle_soundcloud_stream(
                     }
                 }
                 state.record_quality(&cache_key, &quality_badge).await;
+                log_stream_timing(
+                    "soundcloud",
+                    &track_id,
+                    "native_hls",
+                    0,
+                    t_total.elapsed().as_millis() as u64,
+                    t_total.elapsed().as_millis() as u64,
+                );
                 let bytes = Bytes::from(raw);
                 return serve_bytes_with_range(
                     &bytes,
@@ -1248,6 +1330,10 @@ async fn serve_ytm_stream(
                 {
                     Ok(resp) if resp.status().is_success() && !response_is_invalid_html_or_empty(&resp) => {
                         let resolved_mime = resolved.mime_type.clone();
+                        if !is_head {
+                            let elapsed_ms = t_total.elapsed().as_millis() as u64;
+                            log_stream_timing("youtube", &video_id, "ytm_auth", 0, elapsed_ms, elapsed_ms);
+                        }
                         return stream_upstream_response_to_client(
                             state,
                             &ytm_key,

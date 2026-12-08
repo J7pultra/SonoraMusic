@@ -763,20 +763,20 @@ pub async fn prefetch_track(state: State<'_, AppState>, video_id: String) -> Res
                 if !spotify.is_premium_active().await || spotify.is_librespot_in_cooldown() {
                     if let Ok(meta) = spotify.get_track_info(&video_id).await {
                         let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                        let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
+                        crate::audio::proxy::prefetch_bridge_track(proxy, q).await;
                     }
                 }
             }
             ProviderKind::AppleMusic => {
                 if let Ok(meta) = apple.get_track_info(&video_id).await {
                     let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                    let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
+                    crate::audio::proxy::prefetch_bridge_track(proxy, q).await;
                 }
             }
             ProviderKind::SoundCloud => {
                 if let Ok(meta) = soundcloud.get_track_info(&video_id).await {
                     let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                    let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
+                    crate::audio::proxy::prefetch_bridge_track(proxy, q).await;
                 }
             }
         }

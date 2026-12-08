@@ -167,6 +167,14 @@ fn configure_hidden(_cmd: &mut Command) {}
 
 /// 100% isolated anonymous audio resolver and track matcher.
 /// Never reads or sends Google user cookies (`session.json`), SAPISIDHASH, or AuthSession.
+const LEVEL1_CLIENTS: [&str; 5] = [
+    "ANDROID_VR",
+    "IOS",
+    "IOS_MUSIC",
+    "ANDROID_MUSIC",
+    "WEB_REMIX",
+];
+
 #[derive(Clone)]
 pub struct AnonymousAudioBridge {
     http: Client,
@@ -178,6 +186,7 @@ pub struct AnonymousAudioBridge {
     url_cache: Arc<RwLock<HashMap<String, CachedBridgeStream>>>,
     in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     level1_breaker_until: Arc<AtomicU64>,
+    client_breakers: Arc<std::sync::RwLock<HashMap<String, u64>>>,
 }
 
 impl AnonymousAudioBridge {
@@ -214,11 +223,43 @@ impl AnonymousAudioBridge {
             url_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             level1_breaker_until: Arc::new(AtomicU64::new(0)),
+            client_breakers: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
+    pub fn is_client_breaker_open(&self, client_name: &str) -> bool {
+        let now = unix_timestamp_secs();
+        self.client_breakers
+            .read()
+            .ok()
+            .and_then(|map| map.get(client_name).copied())
+            .is_some_and(|until| until > now)
+    }
+
+    pub fn trip_client_breaker(&self, client_name: &str, reason: &str) {
+        let until = unix_timestamp_secs() + LEVEL1_BREAKER_SECS;
+        if let Ok(mut map) = self.client_breakers.write() {
+            map.insert(client_name.to_string(), until);
+        }
+        log_internal(
+            "bridge",
+            &format!("Level 1 {client_name} tripped for 20m ({reason})"),
+        );
+    }
+
     pub fn is_level1_circuit_open(&self) -> bool {
-        self.level1_breaker_until.load(Ordering::Relaxed) > unix_timestamp_secs()
+        let now = unix_timestamp_secs();
+        if self.level1_breaker_until.load(Ordering::Relaxed) > now {
+            return true;
+        }
+        self.client_breakers
+            .read()
+            .ok()
+            .is_some_and(|map| {
+                LEVEL1_CLIENTS
+                    .iter()
+                    .all(|client| map.get(*client).copied().is_some_and(|until| until > now))
+            })
     }
 
     pub fn trip_level1_circuit_breaker(&self) {
@@ -230,6 +271,9 @@ impl AnonymousAudioBridge {
     #[cfg(test)]
     pub(crate) fn reset_level1_circuit_breaker(&self) {
         self.level1_breaker_until.store(0, Ordering::Relaxed);
+        if let Ok(mut map) = self.client_breakers.write() {
+            map.clear();
+        }
     }
 
     pub fn http(&self) -> &Client {
@@ -833,6 +877,9 @@ impl AnonymousAudioBridge {
 
         let mut mobile_login_required_hits = 0usize;
         for (client_name, client_ver, header_id, ua, endpoint, client_sts) in clients {
+            if self.is_client_breaker_open(client_name) {
+                continue;
+            }
             let mut client_obj = json!({
                 "clientName": client_name,
                 "clientVersion": client_ver,
@@ -900,13 +947,16 @@ impl AnonymousAudioBridge {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if status != "OK" {
-                if status == "LOGIN_REQUIRED" && *client_name != "WEB_REMIX" {
-                    mobile_login_required_hits += 1;
-                }
                 log_internal(
                     "bridge",
                     &format!("Level 1 {client_name} playability={status} for {video_id}"),
                 );
+                if status == "LOGIN_REQUIRED" {
+                    self.trip_client_breaker(client_name, status);
+                    if *client_name != "WEB_REMIX" {
+                        mobile_login_required_hits += 1;
+                    }
+                }
                 continue;
             }
 
@@ -983,13 +1033,15 @@ impl AnonymousAudioBridge {
                 probe_headers.insert("Referer".to_string(), "https://music.youtube.com/".to_string());
             }
 
-            if !self.validate_audio_url_with_headers(&final_url, &probe_headers).await {
+            let (probe_ok, probed_total_len) =
+                self.probe_audio_url_with_headers(&final_url, &probe_headers).await;
+            if !probe_ok {
                 log_internal(
                     "bridge",
                     &format!("Level 1 strict 2.5s probe failed ({client_name}) for {video_id}"),
                 );
+                self.trip_client_breaker(client_name, "probe_failed");
                 if *client_name == "WEB_REMIX" {
-                    self.trip_level1_circuit_breaker();
                     return None;
                 }
                 continue;
@@ -1005,11 +1057,14 @@ impl AnonymousAudioBridge {
                 .unwrap_or("audio/webm")
                 .trim()
                 .to_string();
-            let content_length = fmt.get("contentLength").and_then(|c| {
-                c.as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| c.as_u64())
-            });
+            let content_length = fmt
+                .get("contentLength")
+                .and_then(|c| {
+                    c.as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| c.as_u64())
+                })
+                .or(probed_total_len);
             let itag = fmt.get("itag").and_then(Value::as_i64).unwrap_or(0);
             let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(160_000);
             let expires_at = extract_expire_param(&final_url)
@@ -1052,9 +1107,17 @@ impl AnonymousAudioBridge {
         url: &str,
         extra_headers: &HashMap<String, String>,
     ) -> bool {
+        self.probe_audio_url_with_headers(url, extra_headers).await.0
+    }
+
+    pub async fn probe_audio_url_with_headers(
+        &self,
+        url: &str,
+        extra_headers: &HashMap<String, String>,
+    ) -> (bool, Option<u64>) {
         let fut = async {
             let build = |client: &Client| {
-                let mut req = client.get(url).header(header::RANGE, "bytes=0-1023");
+                let mut req = client.get(url).header(header::RANGE, "bytes=0-4095");
                 for (k, v) in extra_headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -1065,13 +1128,13 @@ impl AnonymousAudioBridge {
                 Ok(r) => r,
                 Err(_) => match build(&self.http1).send().await {
                     Ok(r) => r,
-                    Err(_) => return false,
+                    Err(_) => return (false, None),
                 },
             };
 
             let status = resp.status();
             if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
-                return false;
+                return (false, None);
             }
 
             let ct = resp
@@ -1082,11 +1145,28 @@ impl AnonymousAudioBridge {
                 .to_ascii_lowercase();
 
             if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") {
-                return false;
+                return (false, None);
             }
             if !ct.is_empty() && !ct.starts_with("audio/") && !ct.starts_with("application/octet-stream") {
-                return false;
+                return (false, None);
             }
+
+            let probed_total = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cr| cr.split('/').nth(1))
+                .and_then(|tot| tot.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    if status == StatusCode::OK {
+                        resp.headers()
+                            .get(header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    }
+                });
 
             let mut read_total: usize = 0;
             let mut prefix: Vec<u8> = Vec::with_capacity(64);
@@ -1098,23 +1178,23 @@ impl AnonymousAudioBridge {
                             prefix.extend_from_slice(&chunk[..take]);
                             let head_str = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
                             if head_str.contains("<!doctype") || head_str.contains("<html") {
-                                return false;
+                                return (false, None);
                             }
                         }
                         read_total += chunk.len();
                     }
                     Ok(Some(_)) => continue,
                     Ok(None) => break,
-                    Err(_) => return false,
+                    Err(_) => return (false, None),
                 }
             }
 
-            read_total >= MIN_PROBE_BYTES
+            (read_total >= MIN_PROBE_BYTES, probed_total)
         };
 
         tokio::time::timeout(PROBE_TIMEOUT, fut)
             .await
-            .unwrap_or(false)
+            .unwrap_or((false, None))
     }
 
     /// Level 2: Anti-block fallback using `yt-dlp.exe`.
@@ -1843,6 +1923,31 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50), "circuit breaker must return in 0ms");
 
         bridge.reset_level1_circuit_breaker();
+        assert!(!bridge.is_level1_circuit_open());
+    }
+
+    #[test]
+    fn per_client_circuit_breaker_skips_tripped_clients_while_preserving_healthy_one() {
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let cache = AudioCache::new(cfg);
+        let bridge = AnonymousAudioBridge::new(cache);
+
+        for c in ["ANDROID_VR", "IOS", "IOS_MUSIC", "ANDROID_MUSIC"] {
+            bridge.trip_client_breaker(c, "LOGIN_REQUIRED");
+            assert!(bridge.is_client_breaker_open(c));
+        }
+
+        // Healthy WEB_REMIX keeps Level 1 globally open=false until it also fails
+        assert!(!bridge.is_client_breaker_open("WEB_REMIX"));
+        assert!(!bridge.is_level1_circuit_open());
+
+        // Once WEB_REMIX also trips, all Level 1 clients are open and resolve_level1_anonymous skips in 0ms
+        bridge.trip_client_breaker("WEB_REMIX", "probe_failed");
+        assert!(bridge.is_client_breaker_open("WEB_REMIX"));
+        assert!(bridge.is_level1_circuit_open());
+
+        bridge.reset_level1_circuit_breaker();
+        assert!(!bridge.is_client_breaker_open("ANDROID_VR"));
         assert!(!bridge.is_level1_circuit_open());
     }
 

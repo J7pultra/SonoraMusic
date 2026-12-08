@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,9 @@ use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache as LibrespotCache;
 use librespot_core::config::SessionConfig;
-use librespot_core::{Session, SpotifyId, SpotifyUri};
-use librespot_metadata::audio::AudioFileFormat;
+use librespot_core::{FileId, Session, SpotifyId, SpotifyUri};
+use librespot_metadata::audio::{AudioFileFormat, AudioFiles};
+use librespot_metadata::restriction::Restrictions;
 use librespot_metadata::{Metadata, Track as SpotMetaTrack};
 use librespot_oauth::OAuthClientBuilder;
 use regex::Regex;
@@ -58,6 +59,7 @@ const LIBRESPOT_OAUTH_BIND_ADDR: &str = "127.0.0.1:8898";
 const LIBRESPOT_OAUTH_SCOPE: &str = "streaming";
 const LIBRESPOT_OAUTH_WINDOW: &str = "spotify-librespot-oauth";
 const LIBRESPOT_CRED_COOLDOWN_SECS: u64 = 300;
+const LIBRESPOT_AUDIO_KEY_COOLDOWN_SECS: i64 = 30 * 60;
 
 fn fallback_pathfinder_hash(op: &str) -> Option<&'static str> {
     match op {
@@ -429,6 +431,9 @@ pub struct SpotifyProvider {
     librespot_session: Arc<Mutex<Option<Session>>>,
     librespot_cooldown_until: Arc<AtomicU64>,
     librespot_cred_cooldown_until: Arc<AtomicU64>,
+    audio_key_failures: Arc<AtomicU32>,
+    audio_key_cooldown_until: Arc<AtomicI64>,
+    first_audio_key_logged: Arc<AtomicBool>,
     librespot_oauth_lock: Arc<Mutex<()>>,
     librespot_cache_override: Option<PathBuf>,
     ogg_cache: Arc<Mutex<OggMemoryCache>>,
@@ -454,6 +459,9 @@ impl SpotifyProvider {
             librespot_session: Arc::new(Mutex::new(None)),
             librespot_cooldown_until: Arc::new(AtomicU64::new(0)),
             librespot_cred_cooldown_until: Arc::new(AtomicU64::new(0)),
+            audio_key_failures: Arc::new(AtomicU32::new(0)),
+            audio_key_cooldown_until: Arc::new(AtomicI64::new(0)),
+            first_audio_key_logged: Arc::new(AtomicBool::new(false)),
             librespot_oauth_lock: Arc::new(Mutex::new(())),
             librespot_cache_override: None,
             ogg_cache: Arc::new(Mutex::new(OggMemoryCache::new(6))),
@@ -527,6 +535,9 @@ impl SpotifyProvider {
         }
         self.librespot_cooldown_until.store(0, Ordering::Relaxed);
         self.librespot_cred_cooldown_until.store(0, Ordering::Relaxed);
+        self.audio_key_failures.store(0, Ordering::Relaxed);
+        self.audio_key_cooldown_until.store(0, Ordering::Relaxed);
+        self.first_audio_key_logged.store(false, Ordering::Relaxed);
         self.ogg_cache.lock().await.clear();
         self.ogg_in_flight.lock().await.clear();
         self.track_cache.write().await.clear();
@@ -1617,6 +1628,30 @@ impl SpotifyProvider {
         let now = now_secs();
         self.librespot_cooldown_until.load(Ordering::Relaxed) > now
             || self.librespot_cred_cooldown_until.load(Ordering::Relaxed) > now
+            || self.is_audio_key_in_cooldown()
+    }
+
+    pub fn is_audio_key_in_cooldown(&self) -> bool {
+        self.audio_key_cooldown_until.load(Ordering::Relaxed) > now_secs() as i64
+    }
+
+    pub fn mark_audio_key_failure(&self) -> (u32, bool) {
+        let count = self.audio_key_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        let tripped = count >= 2;
+        if tripped {
+            let until = (now_secs() as i64).saturating_add(LIBRESPOT_AUDIO_KEY_COOLDOWN_SECS);
+            self.audio_key_cooldown_until.store(until, Ordering::Relaxed);
+            log_internal(
+                "spotify",
+                "librespot audio_key circuit breaker OPEN for 30 minutes after 2 consecutive failures",
+            );
+        }
+        (count, tripped)
+    }
+
+    pub fn mark_audio_key_success(&self) {
+        self.audio_key_failures.store(0, Ordering::Relaxed);
+        self.audio_key_cooldown_until.store(0, Ordering::Relaxed);
     }
 
     pub fn is_librespot_cred_cooldown(&self) -> bool {
@@ -2006,6 +2041,53 @@ impl SpotifyProvider {
         }
     }
 
+    async fn collect_track_playback_candidates(
+        session: &Session,
+        primary_spot_id: SpotifyId,
+        track_uri: &SpotifyUri,
+    ) -> Result<Vec<(SpotifyId, Vec<(AudioFileFormat, FileId, &'static str)>, bool)>, String> {
+        let meta = tokio::time::timeout(Duration::from_secs(6), SpotMetaTrack::get(session, track_uri))
+            .await
+            .map_err(|_| "librespot metadata timed out".to_string())?
+            .map_err(|e| format!("librespot metadata error: {e}"))?;
+
+        let country = session.country();
+        let mut out: Vec<(SpotifyId, Vec<(AudioFileFormat, FileId, &'static str)>, bool)> = Vec::new();
+
+        let primary_files = collect_ogg_files(&meta.files);
+        let primary_restricted = is_track_restricted(&meta.restrictions, &country);
+        if !primary_restricted && !primary_files.is_empty() {
+            out.push((primary_spot_id, primary_files.clone(), false));
+        }
+
+        // Check regional/catalogue alternatives using each alternative's own SpotifyId
+        for alt_uri in meta.alternatives.iter().take(6) {
+            if let Ok(Ok(alt_meta)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                SpotMetaTrack::get(session, alt_uri),
+            )
+            .await
+            {
+                if let Ok(alt_spot_id) = SpotifyId::try_from(&alt_meta.id) {
+                    let alt_files = collect_ogg_files(&alt_meta.files);
+                    if !alt_files.is_empty() && !is_track_restricted(&alt_meta.restrictions, &country)
+                    {
+                        out.push((alt_spot_id, alt_files, true));
+                    }
+                }
+            }
+        }
+
+        if out.is_empty() && !primary_files.is_empty() {
+            out.push((primary_spot_id, primary_files, false));
+        }
+
+        if out.is_empty() {
+            return Err("No playable Ogg Vorbis stream".to_string());
+        }
+        Ok(out)
+    }
+
     /// Resolves decrypted 320 kbps Ogg Vorbis audio bytes via librespot ONLY for verified Premium accounts.
     pub async fn resolve_premium_ogg_bytes(&self, track_id: &str) -> Result<(Bytes, String), String> {
         let clean_id = track_id.strip_prefix("spotify:track:").unwrap_or(track_id);
@@ -2019,7 +2101,7 @@ impl SpotifyProvider {
         }
 
         if self.is_librespot_in_cooldown() {
-            return Err("librespot reconnect backoff active; falling back per-track".to_string());
+            return Err("librespot cooldown active; falling back per-track in 0ms".to_string());
         }
 
         // Coalesce concurrent Range/retry requests for the same track so librespot downloads once.
@@ -2029,13 +2111,17 @@ impl SpotifyProvider {
         if let Some(cached) = self.ogg_cache.lock().await.get(clean_id) {
             return Ok(cached);
         }
+        if self.is_librespot_in_cooldown() {
+            return Err("librespot cooldown active; falling back per-track in 0ms".to_string());
+        }
 
         let spot_id = SpotifyId::from_base62(clean_id)
             .map_err(|e| format!("Invalid Spotify track id '{clean_id}': {e}"))?;
         let track_uri = SpotifyUri::Track { id: spot_id };
 
-        // Attempt 1 (reuse session) -> Attempt 2 (reconnect fresh session if socket dropped/token refreshed)
         let mut last_err = String::new();
+        let mut track_saw_audio_key_error = false;
+
         for reconnect_attempt in 0..2 {
             let session = match self.get_or_connect_librespot(reconnect_attempt > 0).await {
                 Ok(s) => s,
@@ -2045,129 +2131,180 @@ impl SpotifyProvider {
                 }
             };
 
-            let meta = match tokio::time::timeout(
-                Duration::from_secs(6),
-                SpotMetaTrack::get(&session, &track_uri),
-            )
-            .await
-            {
-                Ok(Ok(m)) => m,
-                Ok(Err(e)) => {
-                    let msg = format!("librespot metadata error for {clean_id}: {e}");
+            let candidates = match Self::collect_track_playback_candidates(&session, spot_id, &track_uri).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("{e} for {clean_id}");
                     last_err = msg.clone();
                     if msg.contains("INVALID_CREDENTIALS") {
                         self.handle_invalid_librespot_credentials().await;
                         return Err(msg);
                     }
-                    self.invalidate_librespot_session().await;
-                    continue;
-                }
-                Err(_) => {
-                    last_err = format!("librespot metadata timed out for {clean_id}");
-                    self.invalidate_librespot_session().await;
-                    continue;
-                }
-            };
-
-            let Some((file_id, badge)) = meta
-                .files
-                .get(&AudioFileFormat::OGG_VORBIS_320)
-                .map(|id| (*id, "320k OGG".to_string()))
-                .or_else(|| {
-                    meta.files
-                        .get(&AudioFileFormat::OGG_VORBIS_160)
-                        .map(|id| (*id, "160k OGG".to_string()))
-                })
-                .or_else(|| {
-                    meta.files
-                        .get(&AudioFileFormat::OGG_VORBIS_96)
-                        .map(|id| (*id, "96k OGG".to_string()))
-                })
-            else {
-                // Track itself has no OGG stream (region/restriction): fail this track cleanly without banning session
-                return Err(format!("No playable Ogg Vorbis stream for {clean_id}"));
-            };
-
-            let key = match tokio::time::timeout(
-                Duration::from_secs(6),
-                session.audio_key().request(spot_id, file_id),
-            )
-            .await
-            {
-                Ok(Ok(k)) => k,
-                Ok(Err(e)) => {
-                    last_err = format!("librespot audio key error: {e}");
-                    self.invalidate_librespot_session().await;
-                    continue;
-                }
-                Err(_) => {
-                    last_err = "librespot audio key timed out".to_string();
+                    if msg.contains("No playable Ogg Vorbis stream") {
+                        return Err(msg);
+                    }
                     self.invalidate_librespot_session().await;
                     continue;
                 }
             };
 
-            let audio_file = match tokio::time::timeout(
-                Duration::from_secs(8),
-                AudioFile::open(&session, file_id, 512 * 1024),
-            )
-            .await
-            {
-                Ok(Ok(f)) => f,
-                Ok(Err(e)) => {
-                    last_err = format!("librespot AudioFile open error: {e}");
-                    continue;
-                }
-                Err(_) => {
-                    last_err = "librespot AudioFile open timed out".to_string();
-                    continue;
-                }
-            };
+            let mut need_reconnect = false;
+            for (cand_spot_id, file_formats, from_alternative) in candidates {
+                for (fmt, file_id, badge) in file_formats {
+                    let key_res = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        session.audio_key().request(cand_spot_id, file_id),
+                    )
+                    .await;
 
-            if let Ok(ctrl) = audio_file.get_stream_loader_controller() {
-                ctrl.set_stream_mode();
-            }
+                    let key = match key_res {
+                        Ok(Ok(k)) => k,
+                        Ok(Err(e)) => {
+                            let err_str = e.to_string();
+                            last_err = format!("librespot audio key error: {err_str}");
+                            if err_str.contains("audio key error") || err_str.contains("AesKey") {
+                                track_saw_audio_key_error = true;
+                                if !self.first_audio_key_logged.swap(true, Ordering::SeqCst) {
+                                    let user_type = session
+                                        .get_user_attribute("type")
+                                        .unwrap_or_else(|| "unknown".to_string());
+                                    let country = session.country();
+                                    log_internal(
+                                        "spotify",
+                                        &format!(
+                                            "AudioKey diagnostic: user_type={user_type} country={country} format={fmt:?} from_alternative={from_alternative} track={clean_id} err={err_str}"
+                                        ),
+                                    );
+                                }
+                                // Try next quality (320->160->96) or alternative track without disconnecting socket
+                                continue;
+                            }
+                            need_reconnect = true;
+                            break;
+                        }
+                        Err(_) => {
+                            last_err = "librespot audio key timed out".to_string();
+                            need_reconnect = true;
+                            break;
+                        }
+                    };
 
-            let decode_fut = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
-                let mut decrypted = AudioDecrypt::new(Some(key), audio_file);
-                let mut raw = Vec::with_capacity(4 * 1024 * 1024);
-                let mut buf = vec![0u8; 256 * 1024];
-                loop {
-                    match decrypted.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => raw.extend_from_slice(&buf[..n]),
-                        Err(e) => return Err(format!("Error decrypting Spotify OGG stream: {e}")),
+                    let audio_file = match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        AudioFile::open(&session, file_id, 512 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(f)) => f,
+                        Ok(Err(e)) => {
+                            last_err = format!("librespot AudioFile open error: {e}");
+                            continue;
+                        }
+                        Err(_) => {
+                            last_err = "librespot AudioFile open timed out".to_string();
+                            continue;
+                        }
+                    };
+
+                    if let Ok(ctrl) = audio_file.get_stream_loader_controller() {
+                        ctrl.set_stream_mode();
+                    }
+
+                    let decode_fut = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
+                        let mut decrypted = AudioDecrypt::new(Some(key), audio_file);
+                        let mut raw = Vec::with_capacity(4 * 1024 * 1024);
+                        let mut buf = vec![0u8; 256 * 1024];
+                        loop {
+                            match decrypted.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                                Err(e) => return Err(format!("Error decrypting Spotify OGG stream: {e}")),
+                            }
+                        }
+                        extract_ogg_payload(&raw)
+                    });
+
+                    match tokio::time::timeout(Duration::from_secs(25), decode_fut).await {
+                        Ok(Ok(Ok(b))) if !b.is_empty() => {
+                            self.mark_audio_key_success();
+                            let badge_str = badge.to_string();
+                            self.ogg_cache
+                                .lock()
+                                .await
+                                .insert(clean_id.to_string(), b.clone(), badge_str.clone());
+                            return Ok((b, badge_str));
+                        }
+                        Ok(Ok(Ok(_))) => {
+                            last_err = "Empty decrypted Spotify OGG stream".to_string();
+                        }
+                        Ok(Ok(Err(e))) => {
+                            last_err = e;
+                        }
+                        Ok(Err(e)) => {
+                            last_err = format!("librespot decode task panicked: {e}");
+                        }
+                        Err(_) => {
+                            last_err = format!("librespot stream download timed out for {clean_id}");
+                        }
                     }
                 }
-
-                extract_ogg_payload(&raw)
-            });
-
-            match tokio::time::timeout(Duration::from_secs(25), decode_fut).await {
-                Ok(Ok(Ok(b))) if !b.is_empty() => {
-                    self.ogg_cache
-                        .lock()
-                        .await
-                        .insert(clean_id.to_string(), b.clone(), badge.clone());
-                    return Ok((b, badge));
-                }
-                Ok(Ok(Ok(_))) => {
-                    return Err("Empty decrypted Spotify OGG stream".to_string());
-                }
-                Ok(Ok(Err(e))) => {
-                    return Err(e);
-                }
-                Ok(Err(e)) => {
-                    return Err(format!("librespot decode task panicked: {e}"));
-                }
-                Err(_) => {
-                    return Err(format!("librespot stream download timed out for {clean_id}"));
+                if need_reconnect {
+                    break;
                 }
             }
+
+            if need_reconnect {
+                self.invalidate_librespot_session().await;
+                continue;
+            }
+            break;
+        }
+
+        if track_saw_audio_key_error {
+            self.mark_audio_key_failure();
         }
 
         Err(last_err)
     }
+}
+
+fn collect_ogg_files(files: &AudioFiles) -> Vec<(AudioFileFormat, FileId, &'static str)> {
+    let mut out = Vec::new();
+    for (fmt, label) in [
+        (AudioFileFormat::OGG_VORBIS_320, "320k OGG"),
+        (AudioFileFormat::OGG_VORBIS_160, "160k OGG"),
+        (AudioFileFormat::OGG_VORBIS_96, "96k OGG"),
+    ] {
+        if let Some(fid) = files.get(&fmt) {
+            out.push((fmt, *fid, label));
+        }
+    }
+    out
+}
+
+fn is_track_restricted(restrictions: &Restrictions, country: &str) -> bool {
+    if country.trim().is_empty() {
+        return false;
+    }
+    let code = country.to_ascii_uppercase();
+    for r in restrictions.iter() {
+        let applies_to_premium = r.catalogue_strs.iter().any(|s| s.eq_ignore_ascii_case("premium"))
+            || r.catalogues.iter().any(|c| format!("{c:?}").to_ascii_lowercase().contains("premium"));
+        if !applies_to_premium && !r.catalogue_strs.is_empty() {
+            continue;
+        }
+        if let Some(ref forbidden) = r.countries_forbidden {
+            if forbidden.iter().any(|c| c.eq_ignore_ascii_case(&code)) {
+                return true;
+            }
+        }
+        if let Some(ref allowed) = r.countries_allowed {
+            if !allowed.is_empty() && !allowed.iter().any(|c| c.eq_ignore_ascii_case(&code)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl MusicProvider for SpotifyProvider {
@@ -3170,5 +3307,47 @@ mod tests {
         assert!(provider.is_librespot_in_cooldown());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn audio_key_circuit_breaker_activates_after_two_consecutive_failures_and_skips_third() {
+        let sess = Arc::new(RwLock::new(SpotifySessionData {
+            access_token: "web_tok".to_string(),
+            client_token: "cli_tok".to_string(),
+            expires_at: now_secs() + 3600,
+            account: Some(UserAccount {
+                name: "Prem".to_string(),
+                handle: None,
+                avatar_url: None,
+                is_premium: true,
+                plan_label: "Premium".to_string(),
+            }),
+            ..Default::default()
+        }));
+        let provider = SpotifyProvider::new(sess);
+
+        assert!(!provider.is_audio_key_in_cooldown());
+        let (c1, t1) = provider.mark_audio_key_failure();
+        assert_eq!(c1, 1);
+        assert!(!t1);
+        assert!(!provider.is_audio_key_in_cooldown());
+
+        // Second consecutive failure opens 30-min circuit breaker
+        let (c2, t2) = provider.mark_audio_key_failure();
+        assert_eq!(c2, 2);
+        assert!(t2);
+        assert!(provider.is_audio_key_in_cooldown());
+        assert!(provider.is_librespot_in_cooldown());
+
+        // Third attempt resolves in 0ms without invoking librespot
+        let t0 = std::time::Instant::now();
+        let res = provider.resolve_premium_ogg_bytes("4cOdK2wGLETKBW3PvgPWqT").await;
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Reset on success
+        provider.mark_audio_key_success();
+        assert!(!provider.is_audio_key_in_cooldown());
+        assert_eq!(provider.audio_key_failures.load(Ordering::Relaxed), 0);
     }
 }
