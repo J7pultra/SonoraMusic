@@ -13,6 +13,7 @@ use crate::models::{
     DEFAULT_DISCORD_CLIENT_ID, FALLBACK_DISCORD_CLIENT_ID, LEGACY_DISCORD_CLIENT_IDS,
     SECONDARY_FALLBACK_DISCORD_CLIENT_ID,
 };
+use crate::providers::ProviderKind;
 
 #[derive(Debug, Clone)]
 pub struct DiscordTrackState {
@@ -24,6 +25,8 @@ pub struct DiscordTrackState {
     pub duration_seconds: Option<f64>,
     pub position_seconds: f64,
     pub is_playing: bool,
+    pub provider: ProviderKind,
+    pub provider_uri: String,
 }
 
 #[derive(Debug, Clone)]
@@ -287,13 +290,43 @@ fn send_validated_activity(
     };
     let state_text = clamp_discord_text(&raw_state, 120);
     let trimmed_album = t.album.trim();
+    let platform_label = t.provider.display_name();
     let album_text = if trimmed_album.is_empty() || trimmed_album.eq_ignore_ascii_case(t.title.trim()) {
-        "YouTube Music".to_string()
+        platform_label.to_string()
     } else {
         clamp_discord_text(trimmed_album, 120)
     };
 
-    let watch_url = format!("https://music.youtube.com/watch?v={}", t.video_id);
+    let (button_label, watch_url) = match t.provider {
+        ProviderKind::SoundCloud => (
+            "Escuchar en SoundCloud",
+            if t.provider_uri.starts_with("http") {
+                t.provider_uri.clone()
+            } else {
+                "https://soundcloud.com".to_string()
+            },
+        ),
+        ProviderKind::Spotify => (
+            "Escuchar en Spotify",
+            if t.provider_uri.starts_with("http") {
+                t.provider_uri.clone()
+            } else {
+                format!("https://open.spotify.com/track/{}", t.video_id)
+            },
+        ),
+        ProviderKind::AppleMusic => (
+            "Escuchar en Apple Music",
+            if t.provider_uri.starts_with("http") {
+                t.provider_uri.clone()
+            } else {
+                "https://music.apple.com".to_string()
+            },
+        ),
+        ProviderKind::YouTubeMusic => (
+            "Escuchar en YT Music",
+            format!("https://music.youtube.com/watch?v={}", t.video_id),
+        ),
+    };
     let large_img = select_discord_cover_url(&t.cover_url, &t.video_id);
     let small_img = if t.is_playing { "play" } else { "pause" };
     let small_txt = if t.is_playing { "Reproduciendo" } else { "En pausa" };
@@ -310,7 +343,7 @@ fn send_validated_activity(
                 .small_image(small_img)
                 .small_text(small_txt),
         )
-        .buttons(vec![Button::new("Escuchar en YT Music", &watch_url)]);
+        .buttons(vec![Button::new(button_label, &watch_url)]);
 
     if t.is_playing {
         if let Some(dur) = t.duration_seconds.filter(|d| *d > 0.0) {

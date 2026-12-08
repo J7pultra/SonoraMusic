@@ -46,6 +46,7 @@ export const api = {
   startGoogleLogin: () => invoke<void>("start_google_login"),
   startSpotifyLogin: () => invoke<void>("start_spotify_login"),
   startAppleLogin: () => invoke<void>("start_apple_login"),
+  startSoundcloudLogin: () => invoke<void>("start_soundcloud_login"),
   switchActiveProvider: (provider: ProviderKind) =>
     invoke<AuthStatus>("switch_active_provider", { provider }),
   getAppleTokens: () => invoke<AppleTokensPayload>("get_apple_tokens"),

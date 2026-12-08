@@ -24,6 +24,7 @@ use crate::innertube::client::PlayerClientKind;
 use crate::innertube::InnerTubeClient;
 use crate::offline::OfflineStore;
 use crate::providers::apple::AppleMusicProvider;
+use crate::providers::soundcloud::{SoundCloudProvider, SoundCloudStreamInfo};
 use crate::providers::spotify::SpotifyProvider;
 
 const PREFETCH_BYTES: usize = 2 * 1024 * 1024;
@@ -35,6 +36,7 @@ pub struct AudioProxyState {
     pub offline: OfflineStore,
     pub spotify: SpotifyProvider,
     pub apple: AppleMusicProvider,
+    pub soundcloud: SoundCloudProvider,
     pub innertube: InnerTubeClient,
     pub http: Client,
     pub http1: Client,
@@ -67,6 +69,7 @@ pub async fn start_audio_proxy(
     offline: OfflineStore,
     spotify: SpotifyProvider,
     apple: AppleMusicProvider,
+    soundcloud: SoundCloudProvider,
     innertube: InnerTubeClient,
 ) -> Result<AudioProxyState, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -85,6 +88,7 @@ pub async fn start_audio_proxy(
         offline,
         spotify,
         apple,
+        soundcloud,
         innertube,
         http,
         http1,
@@ -103,6 +107,12 @@ pub async fn start_audio_proxy(
             "/stream/apple/{track_id}",
             get(handle_apple_stream)
                 .head(handle_apple_stream)
+                .options(handle_options),
+        )
+        .route(
+            "/stream/soundcloud/{track_id}",
+            get(handle_soundcloud_stream)
+                .head(handle_soundcloud_stream)
                 .options(handle_options),
         )
         .route(
@@ -323,6 +333,194 @@ async fn handle_apple_stream(
     };
 
     resolve_ytm_match_and_serve(&state, &meta, method, headers).await
+}
+
+async fn handle_soundcloud_stream(
+    State(state): State<AudioProxyState>,
+    Path(track_id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    // Priority #1: Offline storage (works offline + with Mix DJ)
+    if let Some((offline_path, mime_type, size)) =
+        state.offline.get_audio_for_stream(&track_id).await
+    {
+        return serve_file_with_range(
+            &offline_path,
+            &mime_type,
+            size,
+            range_hdr.as_deref(),
+            method == Method::HEAD,
+        )
+        .await;
+    }
+
+    match state.soundcloud.resolve_stream_info(&track_id).await {
+        Ok(SoundCloudStreamInfo::DirectProgressive {
+            url, content_type, ..
+        }) => {
+            let mut req = if method == Method::HEAD {
+                state.http.head(&url)
+            } else {
+                state.http.get(&url)
+            };
+            if let Some(ref r) = range_hdr {
+                req = req.header(header::RANGE, r.as_str());
+            }
+
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    return empty_error(
+                        StatusCode::from_u16(r.status().as_u16())
+                            .unwrap_or(StatusCode::BAD_GATEWAY),
+                    );
+                }
+                Err(e) => {
+                    eprintln!("SoundCloud progressive fetch failed for {track_id}: {e}");
+                    return empty_error(StatusCode::BAD_GATEWAY);
+                }
+            };
+
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or(content_type);
+            let cr = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let cl = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Length, Content-Range, Accept-Ranges",
+                );
+            if let Some(cr_val) = cr {
+                builder = builder.header(header::CONTENT_RANGE, cr_val);
+            }
+            if let Some(cl_val) = cl {
+                builder = builder.header(header::CONTENT_LENGTH, cl_val);
+            }
+
+            if method == Method::HEAD {
+                return builder
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| empty_error(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+
+            builder
+                .body(Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| empty_error(StatusCode::INTERNAL_SERVER_ERROR))
+        }
+        Ok(SoundCloudStreamInfo::Hls {
+            m3u8_url,
+            content_type,
+            ..
+        }) => match fetch_hls_bytes(&state.http, &m3u8_url).await {
+            Ok(bytes) => {
+                let bytes = Bytes::from(bytes);
+                serve_bytes_with_range(
+                    &bytes,
+                    &content_type,
+                    range_hdr.as_deref(),
+                    method == Method::HEAD,
+                )
+            }
+            Err(e) => {
+                eprintln!("SoundCloud HLS assembly failed for {track_id}: {e}");
+                if let Ok(meta) = state.soundcloud.get_track_info(&track_id).await {
+                    resolve_ytm_match_and_serve(&state, &meta, method, headers).await
+                } else {
+                    empty_error(StatusCode::BAD_GATEWAY)
+                }
+            }
+        },
+        Ok(SoundCloudStreamInfo::SnipFallback { .. }) | Err(_) => {
+            let meta = match state.soundcloud.get_track_info(&track_id).await {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("SoundCloud track lookup failed for {track_id}: {e}");
+                    return empty_error(StatusCode::BAD_GATEWAY);
+                }
+            };
+            resolve_ytm_match_and_serve(&state, &meta, method, headers).await
+        }
+    }
+}
+
+async fn fetch_hls_bytes(http: &Client, m3u8_url: &str) -> Result<Vec<u8>, String> {
+    let base = Url::parse(m3u8_url).map_err(|e| format!("Invalid HLS URL: {e}"))?;
+    let playlist_text = http
+        .get(m3u8_url)
+        .send()
+        .await
+        .map_err(|e| format!("HLS playlist fetch error: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("HLS playlist read error: {e}"))?;
+
+    let mut seg_urls: Vec<String> = Vec::new();
+    for line in playlist_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+            if let Some(start) = rest.find("URI=\"") {
+                let after = &rest[start + 5..];
+                if let Some(end) = after.find('"') {
+                    let uri = &after[..end];
+                    if let Ok(u) = base.join(uri) {
+                        seg_urls.push(u.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Ok(u) = base.join(trimmed) {
+            seg_urls.push(u.to_string());
+        }
+    }
+
+    if seg_urls.is_empty() {
+        return Err("HLS playlist had no media segments".to_string());
+    }
+
+    let mut out = Vec::with_capacity(seg_urls.len() * 64 * 1024);
+    for seg_url in seg_urls {
+        let bytes = http
+            .get(&seg_url)
+            .send()
+            .await
+            .map_err(|e| format!("HLS segment fetch error: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("HLS segment read error: {e}"))?;
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
 }
 
 async fn handle_stream(
@@ -1199,8 +1397,9 @@ mod tests {
         let apple = AppleMusicProvider::new(Arc::new(RwLock::new(
             crate::providers::apple::AppleSessionData::default(),
         )));
+        let soundcloud = SoundCloudProvider::new();
 
-        let proxy = start_audio_proxy(resolver, cache, offline, spotify, apple, innertube)
+        let proxy = start_audio_proxy(resolver, cache, offline, spotify, apple, soundcloud, innertube)
             .await
             .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

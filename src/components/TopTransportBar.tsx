@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -16,6 +16,7 @@ import {
   Maximize2,
   Mic2,
   Minus,
+  Moon,
   Pause,
   Play,
   Repeat,
@@ -25,6 +26,7 @@ import {
   SkipBack,
   SkipForward,
   Square,
+  Sun,
   User,
   Volume1,
   Volume2,
@@ -36,6 +38,7 @@ import { useOfflineStore } from "../store/useOfflineStore";
 import { TrackCover } from "./TrackCover";
 import { useLibraryStore } from "../store/useLibraryStore";
 import { usePlayerStore } from "../store/usePlayerStore";
+import { useThemeStore } from "../store/useThemeStore";
 import { useUiStore } from "../store/useUiStore";
 import { formatTime, type ProviderKind } from "../types/music";
 
@@ -43,6 +46,7 @@ const PROVIDER_META: Array<{ id: ProviderKind; label: string; dot: string }> = [
   { id: "youtube", label: "YouTube Music", dot: "#f43f5e" },
   { id: "spotify", label: "Spotify", dot: "#1ed760" },
   { id: "apple", label: "Apple Music", dot: "#fa2d48" },
+  { id: "soundcloud", label: "SoundCloud", dot: "#ff5500" },
 ];
 
 export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {}) {
@@ -98,6 +102,8 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
 
   const [isMaximized, setIsMaximized] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const colorMode = useThemeStore((s) => s.colorMode);
+  const chooseColorMode = useThemeStore((s) => s.chooseColorMode);
   const [hoverPct, setHoverPct] = useState<number | null>(null);
   const [hoverTime, setHoverTime] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
@@ -275,7 +281,7 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
   return (
     <header
       data-tauri-drag-region
-      className="h-[62px] w-full shrink-0 px-3 grid grid-cols-[auto_minmax(280px,1fr)_auto] items-center gap-3 bg-[#141419]/85 border-b border-white/[0.08] select-none z-40"
+      className="h-[62px] w-full shrink-0 px-3 grid grid-cols-[auto_minmax(280px,1fr)_auto] items-center gap-3 bg-[var(--bg-topbar)] border-b border-white/[0.08] select-none z-40"
     >
       {/* Left: History Nav + Apple Music Transport Controls */}
       <div className="flex items-center gap-3" data-tauri-drag-region>
@@ -334,9 +340,9 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
             {loadingTrackId ? (
               <span className="w-4 h-4 rounded-full border-2 border-[var(--accent-text)] border-t-transparent animate-spin" />
             ) : isPlaying ? (
-              <Pause className="w-4 h-4 fill-white" />
+              <Pause className="w-4 h-4 fill-current" />
             ) : (
-              <Play className="w-4 h-4 fill-white ml-0.5" />
+              <Play className="w-4 h-4 fill-current ml-0.5" />
             )}
           </motion.button>
 
@@ -494,7 +500,7 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
                   />
                   <div
                     style={{ left: `${progressPct}%` }}
-                    className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white shadow transition-opacity pointer-events-none ${
+                    className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-[var(--accent)] shadow transition-opacity pointer-events-none ${
                       isDragging ? "opacity-100 scale-110" : "opacity-0 group-hover/bar:opacity-100"
                     }`}
                   />
@@ -610,6 +616,14 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
           <ListMusic className="w-4 h-4" />
         </button>
 
+        <button
+          onClick={() => chooseColorMode(colorMode === "dark" ? "light" : "dark")}
+          className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.07] transition-colors"
+          title={colorMode === "dark" ? "Cambiar a modo claro" : "Cambiar a modo oscuro"}
+        >
+          {colorMode === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+
         {/* Profile pill */}
         <div className="relative">
           <button
@@ -636,7 +650,7 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
           {menuOpen && (
             <>
               <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
-              <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[#18181f]/95 border border-white/[0.1] shadow-2xl py-1.5 z-50 text-xs">
+              <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[var(--bg-elevated)] border border-white/[0.1] shadow-2xl py-1.5 z-50 text-xs">
                 {authStatus.authenticated ? (
                   <div className="px-3 py-2 border-b border-white/[0.07]">
                     <div className="font-semibold text-white truncate">
@@ -670,7 +684,9 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
                         ? allStatuses.spotify
                         : p.id === "apple"
                           ? allStatuses.apple
-                          : allStatuses.youtube;
+                          : p.id === "soundcloud"
+                            ? allStatuses.soundcloud
+                            : allStatuses.youtube;
                     const isCur = activeProvider === p.id;
                     return (
                       <button
@@ -713,6 +729,25 @@ export function TopTransportBar({ minimal = false }: { minimal?: boolean } = {})
                 >
                   <Layers className="w-3.5 h-3.5 text-zinc-400" />
                   Cambiar de plataforma...
+                </button>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    chooseColorMode(colorMode === "dark" ? "light" : "dark");
+                  }}
+                  className="w-full px-3 py-2 text-left text-zinc-200 hover:bg-white/[0.07] flex items-center gap-2"
+                >
+                  {colorMode === "dark" ? (
+                    <>
+                      <Sun className="w-3.5 h-3.5 text-zinc-400" />
+                      Cambiar a modo claro
+                    </>
+                  ) : (
+                    <>
+                      <Moon className="w-3.5 h-3.5 text-zinc-400" />
+                      Cambiar a modo oscuro
+                    </>
+                  )}
                 </button>
                 <button
                   onClick={() => {

@@ -19,6 +19,7 @@ use crate::offline::{
     OfflineStore,
 };
 use crate::providers::apple::{start_apple_login as run_apple_login, AppleMusicProvider};
+use crate::providers::soundcloud::{start_soundcloud_login as run_soundcloud_login, SoundCloudProvider};
 use crate::providers::spotify::{start_spotify_login as run_spotify_login, SpotifyProvider};
 use crate::providers::{MusicProvider, ProviderKind};
 use crate::system::hardware::HardwareProfile;
@@ -48,6 +49,7 @@ pub struct AllProviderStatuses {
     pub youtube: AuthStatus,
     pub spotify: AuthStatus,
     pub apple: AuthStatus,
+    pub soundcloud: AuthStatus,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -62,6 +64,7 @@ pub struct AppState {
     pub innertube: InnerTubeClient,
     pub spotify: SpotifyProvider,
     pub apple: AppleMusicProvider,
+    pub soundcloud: SoundCloudProvider,
     pub proxy: AudioProxyState,
     pub resolver: StreamResolver,
     pub config: Arc<RwLock<AppConfig>>,
@@ -96,8 +99,9 @@ fn spawn_cold_start(app: &AppHandle, state: &AppState, provider: ProviderKind) {
     let yt_c = state.innertube.clone();
     let sp_c = state.spotify.clone();
     let ap_c = state.apple.clone();
+    let sc_c = state.soundcloud.clone();
     tokio::spawn(async move {
-        crate::taste::run_smart_cold_start(provider, taste_c, yt_c, sp_c, ap_c, app_c).await;
+        crate::taste::run_smart_cold_start(provider, taste_c, yt_c, sp_c, ap_c, sc_c, app_c).await;
     });
 }
 
@@ -118,6 +122,7 @@ pub async fn get_auth_status(state: State<'_, AppState>) -> Result<AuthStatus, S
                 account: cur.account,
             })
         }
+        ProviderKind::SoundCloud => Ok(state.soundcloud.auth_status().await),
         ProviderKind::YouTubeMusic => Ok(state.auth.read().await.to_status()),
     }
 }
@@ -133,6 +138,10 @@ pub async fn refresh_account(app: AppHandle, state: State<'_, AppState>) -> Resu
         ProviderKind::AppleMusic => {
             let _ = state.apple.fetch_account().await;
             get_auth_status(state.clone()).await
+        }
+        ProviderKind::SoundCloud => {
+            let _ = state.soundcloud.check_account().await;
+            Ok(state.soundcloud.auth_status().await)
         }
         ProviderKind::YouTubeMusic => {
             let _ = state.innertube.fetch_account_info().await;
@@ -163,11 +172,13 @@ pub async fn get_all_provider_statuses(
         authenticated: app_s.is_authenticated(),
         account: app_s.account,
     };
+    let soundcloud = state.soundcloud.auth_status().await;
     Ok(AllProviderStatuses {
         active_provider,
         youtube,
         spotify,
         apple,
+        soundcloud,
     })
 }
 
@@ -211,6 +222,14 @@ pub async fn start_apple_login(
         let _ = app.emit("config:updated", cfg.clone());
     }
     run_apple_login(app, state.apple.clone()).await
+}
+
+#[tauri::command]
+pub async fn start_soundcloud_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    run_soundcloud_login(app, state.soundcloud.clone(), Arc::clone(&state.config)).await
 }
 
 #[tauri::command]
@@ -267,6 +286,9 @@ pub async fn logout(
         ProviderKind::AppleMusic => {
             state.apple.clear_session().await?;
         }
+        ProviderKind::SoundCloud => {
+            state.soundcloud.logout().await;
+        }
         ProviderKind::YouTubeMusic => {
             clear_session_file()?;
             {
@@ -306,6 +328,14 @@ pub async fn get_home(
         }
         ProviderKind::AppleMusic => {
             let sections = state.apple.get_home().await?;
+            Ok(HomeFeed {
+                sections,
+                continuation: None,
+                chips: Vec::new(),
+            })
+        }
+        ProviderKind::SoundCloud => {
+            let sections = state.soundcloud.get_home().await?;
             Ok(HomeFeed {
                 sections,
                 continuation: None,
@@ -388,6 +418,7 @@ pub async fn taste_get_personalized_home(
             &state.innertube,
             &state.spotify,
             &state.apple,
+            &state.soundcloud,
             mood_params,
             mood_label,
         )
@@ -443,6 +474,7 @@ pub async fn search_music(
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.search(&query).await,
         ProviderKind::AppleMusic => state.apple.search(&query).await,
+        ProviderKind::SoundCloud => state.soundcloud.search(&query).await,
         ProviderKind::YouTubeMusic => state.innertube.search(&query, filter, continuation).await,
     }
 }
@@ -452,6 +484,7 @@ pub async fn get_library(state: State<'_, AppState>) -> Result<LibraryData, Stri
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.get_library_data().await,
         ProviderKind::AppleMusic => state.apple.get_library_data().await,
+        ProviderKind::SoundCloud => state.soundcloud.get_library_data().await,
         ProviderKind::YouTubeMusic => state.innertube.get_library().await,
     }
 }
@@ -465,6 +498,7 @@ pub async fn get_playlist(
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.get_playlist(&browse_id).await,
         ProviderKind::AppleMusic => state.apple.get_playlist(&browse_id).await,
+        ProviderKind::SoundCloud => state.soundcloud.get_playlist(&browse_id).await,
         ProviderKind::YouTubeMusic => state.innertube.get_playlist(&browse_id, continuation).await,
     }
 }
@@ -474,6 +508,7 @@ pub async fn get_album(state: State<'_, AppState>, browse_id: String) -> Result<
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.get_album(&browse_id).await,
         ProviderKind::AppleMusic => state.apple.get_album(&browse_id).await,
+        ProviderKind::SoundCloud => state.soundcloud.get_album(&browse_id).await,
         ProviderKind::YouTubeMusic => state.innertube.get_album(&browse_id).await,
     }
 }
@@ -486,6 +521,7 @@ pub async fn get_artist(
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.get_artist(&browse_id).await,
         ProviderKind::AppleMusic => state.apple.get_artist(&browse_id).await,
+        ProviderKind::SoundCloud => state.soundcloud.get_artist(&browse_id).await,
         ProviderKind::YouTubeMusic => state.innertube.get_artist(&browse_id).await,
     }
 }
@@ -529,6 +565,12 @@ pub async fn set_like_status(
     match active_provider_kind(&state).await {
         ProviderKind::Spotify => state.spotify.set_like_track(&video_id, status == "LIKE").await,
         ProviderKind::AppleMusic => Ok(()),
+        ProviderKind::SoundCloud => {
+            state
+                .soundcloud
+                .set_like_track(&video_id, status == "LIKE")
+                .await
+        }
         ProviderKind::YouTubeMusic => state.innertube.set_like_status(&video_id, &status).await,
     }
 }
@@ -592,6 +634,25 @@ pub async fn get_track_quality_badge(
             }
             return Ok(Some("160k OPUS".to_string()));
         }
+        ProviderKind::SoundCloud => {
+            if let Ok(info) = state.soundcloud.resolve_stream_info(&video_id).await {
+                let badge = match info {
+                    crate::providers::soundcloud::SoundCloudStreamInfo::SnipFallback { .. } => {
+                        "160K OPUS".to_string()
+                    }
+                    crate::providers::soundcloud::SoundCloudStreamInfo::DirectProgressive {
+                        quality_badge,
+                        ..
+                    }
+                    | crate::providers::soundcloud::SoundCloudStreamInfo::Hls {
+                        quality_badge,
+                        ..
+                    } => quality_badge,
+                };
+                return Ok(Some(badge));
+            }
+            return Ok(Some("128K MP3".to_string()));
+        }
         ProviderKind::YouTubeMusic => {}
     }
 
@@ -652,7 +713,7 @@ pub async fn sync_playback_state(
                 video_id: t.id.clone(),
                 title: t.title.clone(),
                 artist: if artist_str.is_empty() {
-                    "YouTube Music".to_string()
+                    t.provider.display_name().to_string()
                 } else {
                     artist_str
                 },
@@ -661,6 +722,8 @@ pub async fn sync_playback_state(
                 duration_seconds: duration_secs,
                 position_seconds,
                 is_playing,
+                provider: t.provider,
+                provider_uri: t.provider_uri.clone(),
             }));
         }
         None => {

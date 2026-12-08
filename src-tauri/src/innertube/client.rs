@@ -1,10 +1,15 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::{json, Value};
+use tauri::AppHandle;
+use tokio::sync::Mutex;
 
-use crate::auth::sapisid::{build_ytm_headers, WEB_REMIX_USER_AGENT};
-use crate::auth::SharedAuth;
+use crate::auth::login_window::refresh_ytm_cookies_hidden;
+use crate::auth::sapisid::{build_ytm_headers, unix_timestamp_secs, WEB_REMIX_USER_AGENT};
+use crate::auth::{save_session, SharedAuth, CRITICAL_COOKIE_NAMES};
 use crate::innertube::lyrics::fetch_lyrics_for_track;
 use crate::innertube::parsers::{
     parse_account_menu, parse_album_response, parse_artist_response, parse_home_response,
@@ -22,6 +27,9 @@ const YTM_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
 pub struct InnerTubeClient {
     http: Client,
     auth: SharedAuth,
+    app_handle: Arc<OnceLock<AppHandle>>,
+    refresh_lock: Arc<Mutex<()>>,
+    last_cookie_refresh: Arc<AtomicU64>,
 }
 
 impl InnerTubeClient {
@@ -33,7 +41,17 @@ impl InnerTubeClient {
             .build()
             .expect("Failed to build reqwest client");
 
-        Self { http, auth }
+        Self {
+            http,
+            auth,
+            app_handle: Arc::new(OnceLock::new()),
+            refresh_lock: Arc::new(Mutex::new(())),
+            last_cookie_refresh: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        let _ = self.app_handle.set(app);
     }
 
     pub fn http(&self) -> &Client {
@@ -77,6 +95,7 @@ impl InnerTubeClient {
             .map_err(|e| format!("Network error calling {endpoint}: {e}"))?;
 
         let status = resp.status();
+        self.merge_response_cookies(resp.headers()).await;
         let text = resp
             .text()
             .await
@@ -193,10 +212,113 @@ impl InnerTubeClient {
         if !resp.status().is_success() {
             return Err(format!("Player HTTP {}", resp.status()));
         }
+        self.merge_response_cookies(resp.headers()).await;
 
         resp.json::<Value>()
             .await
             .map_err(|e| format!("Invalid player JSON: {e}"))
+    }
+
+    async fn merge_response_cookies(&self, headers: &reqwest::header::HeaderMap) {
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for val in headers.get_all(reqwest::header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            let Some(kv) = raw.split(';').next() else {
+                continue;
+            };
+            let Some((name, value)) = kv.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if !value.is_empty()
+                && (CRITICAL_COOKIE_NAMES.contains(&name) || name.starts_with("__Secure-"))
+            {
+                updates.push((name.to_string(), value.to_string()));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let mut guard = self.auth.write().await;
+        if !guard.is_authenticated() {
+            return;
+        }
+        let mut changed = false;
+        for (k, v) in updates {
+            if guard.cookies.get(&k).map(String::as_str) != Some(v.as_str()) {
+                guard.cookies.insert(k, v);
+                changed = true;
+            }
+        }
+        if changed {
+            guard.updated_at = unix_timestamp_secs();
+            let _ = save_session(&guard);
+        }
+    }
+
+    async fn maybe_refresh_cookies_if_logged_out(&self) -> bool {
+        let Some(app) = self.app_handle.get().cloned() else {
+            return false;
+        };
+        let _guard = self.refresh_lock.lock().await;
+        let now = unix_timestamp_secs();
+        let last = self.last_cookie_refresh.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 30 {
+            return false;
+        }
+        self.last_cookie_refresh.store(now, Ordering::Relaxed);
+        refresh_ytm_cookies_hidden(app, Arc::clone(&self.auth))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn verify_premium_via_web_or_player(&self) -> bool {
+        let session = self.auth.read().await.clone();
+        if !session.is_authenticated() {
+            return false;
+        }
+
+        if let Ok(resp) = self
+            .http
+            .get("https://music.youtube.com/")
+            .header(reqwest::header::COOKIE, session.cookie_header())
+            .header(reqwest::header::USER_AGENT, WEB_REMIX_USER_AGENT)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            if let Ok(html) = resp.text().await {
+                let logged_in = html.contains(r#""LOGGED_IN":true"#);
+                if logged_in
+                    && (html.contains(r#""HAS_MUSIC_SUBSCRIPTION":true"#)
+                        || html.contains(r#""IS_SUBSCRIBER":true"#)
+                        || html.contains(r#""IS_MUSIC_PREMIUM":true"#))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if let Ok(payload) = self
+            .post_player("Y0ZCbKKaJYY", PlayerClientKind::WebRemix, None)
+            .await
+        {
+            if let Some(formats) = payload
+                .pointer("/streamingData/adaptiveFormats")
+                .and_then(|f| f.as_array())
+            {
+                if formats.iter().any(|f| {
+                    matches!(f.get("itag").and_then(|i| i.as_i64()), Some(141 | 774))
+                }) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     pub async fn fetch_account_info(&self) -> Result<Option<UserAccount>, String> {
@@ -205,14 +327,36 @@ impl InnerTubeClient {
             return Ok(None);
         }
 
-        let val = self
+        let mut val = self
             .post_web_remix("account/account_menu", json!({ "deviceTheme": "DEVICE_THEME_SELECTED" }))
             .await?;
-        let account = parse_account_menu(&val);
-        if let Some(ref acc) = account {
+
+        if is_response_logged_in(&val) == Some(false) && self.maybe_refresh_cookies_if_logged_out().await {
+            if let Ok(retried) = self
+                .post_web_remix("account/account_menu", json!({ "deviceTheme": "DEVICE_THEME_SELECTED" }))
+                .await
+            {
+                val = retried;
+            }
+        }
+
+        let logged_in = is_response_logged_in(&val);
+        let mut account = parse_account_menu(&val);
+        if let Some(ref mut acc) = account {
+            if logged_in == Some(true) && !acc.is_premium && self.verify_premium_via_web_or_player().await {
+                acc.is_premium = true;
+                acc.plan_label = "Premium".to_string();
+            } else if logged_in == Some(false) {
+                if let Some(prev) = session.account.as_ref() {
+                    if prev.is_premium {
+                        acc.is_premium = true;
+                        acc.plan_label = prev.plan_label.clone();
+                    }
+                }
+            }
             let mut guard = self.auth.write().await;
             guard.account = Some(acc.clone());
-            let _ = crate::auth::save_session(&guard);
+            let _ = save_session(&guard);
         }
         Ok(account)
     }
@@ -324,7 +468,15 @@ impl InnerTubeClient {
             json!({ "browseId": normalized_id })
         };
 
-        let val = self.post_web_remix("browse", body).await?;
+        let mut val = self.post_web_remix("browse", body.clone()).await?;
+        if is_response_logged_in(&val) == Some(false)
+            && self.auth.read().await.is_authenticated()
+            && self.maybe_refresh_cookies_if_logged_out().await
+        {
+            if let Ok(retried) = self.post_web_remix("browse", body).await {
+                val = retried;
+            }
+        }
         Ok(parse_playlist_response(&normalized_id, &val))
     }
 
@@ -428,4 +580,28 @@ pub enum PlayerClientKind {
     IosMusic,
     AndroidMusic,
     WebRemix,
+}
+
+fn is_response_logged_in(val: &Value) -> Option<bool> {
+    let services = val
+        .pointer("/responseContext/serviceTrackingParams")
+        .and_then(|s| s.as_array())?;
+    for svc in services {
+        let Some(params) = svc.get("params").and_then(|p| p.as_array()) else {
+            continue;
+        };
+        for p in params {
+            let key = p.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if key == "logged_in" || key == "yt_li" {
+                if value == "1" {
+                    return Some(true);
+                }
+                if value == "0" {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
 }

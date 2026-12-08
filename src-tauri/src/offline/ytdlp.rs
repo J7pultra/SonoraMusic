@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::config::bin_dir;
 use crate::models::Track;
+use crate::providers::ProviderKind;
 
 const YTDLP_RELEASE_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
@@ -243,10 +244,29 @@ where
 
     let mut chosen: Option<YtCandidate> = None;
 
-    if let Some(ref isrc) = track.isrc {
-        if !isrc.trim().is_empty() {
-            let isrc_query = format!("ytsearch3:\"{}\"", isrc.trim());
-            let cands = search_candidates(&bin, &isrc_query).await;
+    let video_url = if track.provider == ProviderKind::SoundCloud
+        && track.provider_uri.starts_with("https://soundcloud.com/")
+        && track.quality_badge.as_deref() != Some("160K OPUS")
+    {
+        track.provider_uri.clone()
+    } else {
+        if let Some(ref isrc) = track.isrc {
+            if !isrc.trim().is_empty() {
+                let isrc_query = format!("ytsearch3:\"{}\"", isrc.trim());
+                let cands = search_candidates(&bin, &isrc_query).await;
+                chosen = select_best_candidate(
+                    &cands,
+                    &track.title,
+                    artist_str,
+                    album_str,
+                    track.duration_seconds,
+                );
+            }
+        }
+
+        if chosen.is_none() {
+            let q = format!("ytsearch5:{} - {} official audio", artist_str, track.title);
+            let cands = search_candidates(&bin, &q).await;
             chosen = select_best_candidate(
                 &cands,
                 &track.title,
@@ -255,32 +275,20 @@ where
                 track.duration_seconds,
             );
         }
-    }
 
-    if chosen.is_none() {
-        let q = format!("ytsearch5:{} - {} official audio", artist_str, track.title);
-        let cands = search_candidates(&bin, &q).await;
-        chosen = select_best_candidate(
-            &cands,
-            &track.title,
-            artist_str,
-            album_str,
-            track.duration_seconds,
-        );
-    }
-
-    let video_url = match chosen {
-        Some(c) => format!("https://www.youtube.com/watch?v={}", c.id),
-        None => {
-            if track.id.len() == 11
-                && track
-                    .id
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-            {
-                format!("https://www.youtube.com/watch?v={}", track.id)
-            } else {
-                return Err("No se encontró coincidencia de audio para la canción".to_string());
+        match chosen {
+            Some(c) => format!("https://www.youtube.com/watch?v={}", c.id),
+            None => {
+                if track.id.len() == 11
+                    && track
+                        .id
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                {
+                    format!("https://www.youtube.com/watch?v={}", track.id)
+                } else {
+                    return Err("No se encontró coincidencia de audio para la canción".to_string());
+                }
             }
         }
     };

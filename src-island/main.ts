@@ -40,10 +40,11 @@ function formatTime(sec: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function normalizeTheme(raw?: string | null): "youtube" | "spotify" | "apple" {
+function normalizeTheme(raw?: string | null): "youtube" | "spotify" | "apple" | "soundcloud" {
   const k = (raw ?? "").trim().toLowerCase();
   if (k === "spotify") return "spotify";
   if (k === "apple" || k === "applemusic" || k === "apple_music") return "apple";
+  if (k === "soundcloud" || k === "sound_cloud") return "soundcloud";
   return "youtube";
 }
 

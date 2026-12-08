@@ -79,6 +79,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     youtube: emptyAuthStatus(),
     spotify: emptyAuthStatus(),
     apple: emptyAuthStatus(),
+    soundcloud: emptyAuthStatus(),
   },
   authChecked: false,
   loginInProgress: false,
@@ -241,6 +242,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         await api.startSpotifyLogin();
       } else if (target === "apple") {
         await api.startAppleLogin();
+      } else if (target === "soundcloud") {
+        await api.startSoundcloudLogin();
       } else {
         await api.startGoogleLogin();
       }

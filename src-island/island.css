@@ -20,6 +20,13 @@
   --accent-border: rgba(250, 45, 72, 0.34);
 }
 
+[data-theme="soundcloud"] {
+  --accent: #ff5500;
+  --accent-text: #ff7733;
+  --accent-soft: rgba(255, 85, 0, 0.16);
+  --accent-border: rgba(255, 85, 0, 0.36);
+}
+
 *,
 *::before,
 *::after {

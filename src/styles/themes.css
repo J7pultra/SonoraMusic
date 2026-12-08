@@ -1,7 +1,11 @@
 :root,
 [data-theme="youtube"] {
+  color-scheme: dark;
   --bg-base: #09090b;
   --bg-surface: #121216;
+  --bg-control: #1a1a22;
+  --bg-elevated: rgba(24, 24, 31, 0.96);
+  --bg-topbar: rgba(20, 20, 25, 0.85);
   --accent: #f43f5e;
   --accent-hover: #e11d48;
   --accent-text: #ff5c77;
@@ -12,8 +16,12 @@
 }
 
 [data-theme="spotify"] {
+  color-scheme: dark;
   --bg-base: #080b09;
   --bg-surface: #101613;
+  --bg-control: #161f1a;
+  --bg-elevated: rgba(18, 24, 20, 0.96);
+  --bg-topbar: rgba(14, 19, 16, 0.88);
   --accent: #1ed760;
   --accent-hover: #22c55e;
   --accent-text: #4ade80;
@@ -24,8 +32,12 @@
 }
 
 [data-theme="apple"] {
+  color-scheme: dark;
   --bg-base: #050507;
   --bg-surface: #111115;
+  --bg-control: #1a1a22;
+  --bg-elevated: rgba(24, 24, 31, 0.96);
+  --bg-topbar: rgba(20, 20, 25, 0.85);
   --accent: #fa243c;
   --accent-hover: #e01b32;
   --accent-text: #ff475e;
@@ -35,11 +47,31 @@
   --ambient-glow: radial-gradient(circle at top left, rgba(250, 36, 60, 0.14), transparent 55%);
 }
 
+[data-theme="soundcloud"] {
+  color-scheme: dark;
+  --bg-base: #090706;
+  --bg-surface: #14100d;
+  --bg-control: #1f1914;
+  --bg-elevated: rgba(28, 22, 18, 0.96);
+  --bg-topbar: rgba(20, 16, 13, 0.88);
+  --accent: #ff5500;
+  --accent-hover: #ff6a1a;
+  --accent-text: #ff7733;
+  --accent-soft: rgba(255, 85, 0, 0.16);
+  --accent-border: rgba(255, 85, 0, 0.36);
+  --accent-glow: rgba(255, 85, 0, 0.26);
+  --ambient-glow: radial-gradient(circle at top left, rgba(255, 85, 0, 0.14), transparent 55%);
+}
+
 /* Light mode only applies when authenticated so OnboardingView keeps its crisp dark design */
 [data-auth="true"][data-color-mode="light"],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) {
+  color-scheme: light;
   --bg-base: #ffffff;
   --bg-surface: #f5f5f7;
+  --bg-control: #ffffff;
+  --bg-elevated: rgba(255, 255, 255, 0.97);
+  --bg-topbar: rgba(245, 245, 247, 0.92);
   --accent-glow: rgba(250, 36, 60, 0.16);
   --ambient-glow: radial-gradient(circle at top left, rgba(250, 36, 60, 0.08), transparent 55%);
   color: #1d1d1f;
@@ -84,41 +116,85 @@
   background-color: #f5f5f7;
 }
 
+[data-auth="true"][data-color-mode="light"] .bg-zinc-800,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-zinc-800 {
+  background-color: #e5e5ea;
+}
+
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.03\],
 [data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.04\],
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.045\],
 [data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.05\],
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.055\],
 [data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.06\],
 [data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.07\],
 [data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.08\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.03\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.04\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.045\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.05\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.055\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.06\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.07\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.08\] {
   background-color: rgba(0, 0, 0, 0.045);
 }
 
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.11\],
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.12\],
+[data-auth="true"][data-color-mode="light"] .bg-white\/\[0\.15\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.11\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.12\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .bg-white\/\[0\.15\] {
+  background-color: rgba(0, 0, 0, 0.09);
+}
+
+[data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.07\]:hover,
 [data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.08\]:hover,
 [data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.09\]:hover,
+[data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.11\]:hover,
 [data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.12\]:hover,
 [data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.13\]:hover,
+[data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.14\]:hover,
+[data-auth="true"][data-color-mode="light"] .hover\:bg-white\/\[0\.2\]:hover,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.07\]:hover,
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.08\]:hover,
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.09\]:hover,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.11\]:hover,
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.12\]:hover,
-[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.13\]:hover {
-  background-color: rgba(0, 0, 0, 0.08);
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.13\]:hover,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.14\]:hover,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .hover\:bg-white\/\[0\.2\]:hover {
+  background-color: rgba(0, 0, 0, 0.09);
 }
 
 [data-auth="true"][data-color-mode="light"] .border-white\/\[0\.06\],
 [data-auth="true"][data-color-mode="light"] .border-white\/\[0\.07\],
 [data-auth="true"][data-color-mode="light"] .border-white\/\[0\.08\],
 [data-auth="true"][data-color-mode="light"] .border-white\/\[0\.09\],
+[data-auth="true"][data-color-mode="light"] .border-white\/\[0\.1\],
+[data-auth="true"][data-color-mode="light"] .border-white\/\[0\.12\],
 [data-auth="true"][data-color-mode="light"] .border-white\/10,
+[data-auth="true"][data-color-mode="light"] .border-white\/15,
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.06\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.07\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.08\],
 [data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.09\],
-[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/10 {
-  border-color: rgba(0, 0, 0, 0.09);
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.1\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/\[0\.12\],
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/10,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) .border-white\/15 {
+  border-color: rgba(0, 0, 0, 0.11);
+}
+
+[data-auth="true"][data-color-mode="light"] [data-keep-dark="true"] .text-white,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) [data-keep-dark="true"] .text-white {
+  color: #ffffff;
+}
+
+[data-auth="true"][data-color-mode="light"] [data-keep-dark="true"] .text-zinc-400,
+[data-auth="true"][data-theme="apple"]:not([data-color-mode="dark"]) [data-keep-dark="true"] .text-zinc-400 {
+  color: #a1a1aa;
 }
 
 [data-theme] {

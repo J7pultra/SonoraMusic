@@ -657,6 +657,16 @@ mod tests {
             false,
             true
         ));
+        assert!(!should_send_ytm_playback_tracking(
+            ProviderKind::SoundCloud,
+            true,
+            true
+        ));
+        assert!(!should_send_ytm_playback_tracking(
+            ProviderKind::SoundCloud,
+            false,
+            true
+        ));
     }
 
     #[test]

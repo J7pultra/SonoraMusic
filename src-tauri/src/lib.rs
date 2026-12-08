@@ -25,6 +25,7 @@ use crate::discord_rpc::{spawn_discord_worker, RpcCommand};
 use crate::innertube::InnerTubeClient;
 use crate::offline::{OfflineDownloader, OfflineStore};
 use crate::providers::apple::{load_apple_session, AppleMusicProvider};
+use crate::providers::soundcloud::SoundCloudProvider;
 use crate::providers::spotify::{load_spotify_session, SpotifyProvider};
 use crate::system::hardware::detect_hardware_profile;
 use crate::system::island::IslandController;
@@ -55,9 +56,11 @@ pub fn shutdown_app(app: &AppHandle) {
         "island",
         "overlay",
         "google-login",
+        "google-refresh",
         "spotify-login",
         "spotify-refresh",
         "apple-login",
+        "soundcloud-login",
     ] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
@@ -108,6 +111,8 @@ pub fn run() {
     let shared_apple = Arc::new(RwLock::new(load_apple_session()));
     let apple_provider = AppleMusicProvider::new(shared_apple);
 
+    let soundcloud_provider = SoundCloudProvider::new();
+
     let resolver = StreamResolver::new(innertube.clone(), Arc::clone(&shared_config));
     let cache = AudioCache::new(Arc::clone(&shared_config));
     let offline_store = OfflineStore::new().expect("Failed initializing offline storage");
@@ -123,6 +128,7 @@ pub fn run() {
             offline_store.clone(),
             spotify_provider.clone(),
             apple_provider.clone(),
+            soundcloud_provider.clone(),
             innertube.clone(),
         ))
         .expect("Failed starting local audio proxy");
@@ -166,6 +172,7 @@ pub fn run() {
                     offline_store.clone(),
                     resolver.clone(),
                     innertube.clone(),
+                    soundcloud_provider.clone(),
                     rt_handle.clone(),
                 );
 
@@ -184,6 +191,7 @@ pub fn run() {
                 island.update_perf_mode(&app_handle, &eff_perf, hardware_profile.total_ram_gb);
 
                 configure_webview2_lockdown(&main_win);
+                innertube.set_app_handle(app_handle.clone());
                 spotify_provider.set_app_handle(app_handle.clone());
 
                 app.manage(AppState {
@@ -191,6 +199,7 @@ pub fn run() {
                     innertube: innertube.clone(),
                     spotify: spotify_provider.clone(),
                     apple: apple_provider.clone(),
+                    soundcloud: soundcloud_provider.clone(),
                     proxy: proxy_state.clone(),
                     resolver: resolver.clone(),
                     config: Arc::clone(&shared_config),
@@ -216,6 +225,7 @@ pub fn run() {
                     let boot_yt = innertube.clone();
                     let boot_sp = spotify_provider.clone();
                     let boot_ap = apple_provider.clone();
+                    let boot_sc = soundcloud_provider.clone();
                     rt_handle.spawn(async move {
                         crate::taste::run_smart_cold_start(
                             boot_provider,
@@ -223,6 +233,7 @@ pub fn run() {
                             boot_yt,
                             boot_sp,
                             boot_ap,
+                            boot_sc,
                             boot_app,
                         )
                         .await;
@@ -293,6 +304,7 @@ pub fn run() {
             commands::start_google_login,
             commands::start_spotify_login,
             commands::start_apple_login,
+            commands::start_soundcloud_login,
             commands::switch_active_provider,
             commands::get_apple_tokens,
             commands::logout,

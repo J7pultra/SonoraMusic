@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter};
 use crate::innertube::InnerTubeClient;
 use crate::models::Track;
 use crate::providers::apple::AppleMusicProvider;
+use crate::providers::soundcloud::SoundCloudProvider;
 use crate::providers::spotify::SpotifyProvider;
 use crate::providers::{MusicProvider, ProviderKind};
 use crate::taste::engine::{
@@ -190,6 +191,7 @@ pub async fn run_smart_cold_start(
     innertube: InnerTubeClient,
     spotify: SpotifyProvider,
     apple: AppleMusicProvider,
+    soundcloud: SoundCloudProvider,
     app_handle: AppHandle,
 ) {
     let user_id: Option<String> = match provider {
@@ -225,6 +227,10 @@ pub async fn run_smart_cold_start(
                 .as_ref()
                 .and_then(|a| a.handle.clone().or_else(|| Some(a.name.clone())))
         }
+        ProviderKind::SoundCloud => match soundcloud.user_id().await {
+            Some(uid) => Some(uid.to_string()),
+            None => return,
+        },
     };
 
     if !taste_engine
@@ -277,6 +283,25 @@ pub async fn run_smart_cold_start(
             if let Ok(lib) = apple.get_library_data().await {
                 for pl_item in lib.playlists.into_iter().take(MAX_PLAYLISTS) {
                     if let Ok(pl) = apple.get_playlist(&pl_item.id).await {
+                        if !pl.tracks.is_empty() {
+                            playlist_batches.push(
+                                pl.tracks.into_iter().take(MAX_TRACKS_PER_PLAYLIST).collect(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ProviderKind::SoundCloud => {
+            if let Ok(liked) = soundcloud.get_liked_tracks().await {
+                liked_tracks = liked.into_iter().take(MAX_LIKED_TRACKS).collect();
+            }
+            if let Ok(hist) = soundcloud.get_play_history(MAX_RECENT_TRACKS).await {
+                recent_history = hist.into_iter().take(MAX_RECENT_TRACKS).collect();
+            }
+            if let Ok(playlists) = soundcloud.get_user_playlists().await {
+                for pl_item in playlists.into_iter().take(MAX_PLAYLISTS) {
+                    if let Ok(pl) = soundcloud.get_playlist(&pl_item.id).await {
                         if !pl.tracks.is_empty() {
                             playlist_batches.push(
                                 pl.tracks.into_iter().take(MAX_TRACKS_PER_PLAYLIST).collect(),

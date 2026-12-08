@@ -29,6 +29,7 @@ import {
 function providerDisplayName(p: ProviderKind): string {
   if (p === "spotify") return "Spotify";
   if (p === "apple") return "Apple Music";
+  if (p === "soundcloud") return "SoundCloud";
   return "YouTube Music";
 }
 
@@ -43,6 +44,9 @@ function buildShareUrl(
   }
   if (provider === "apple") {
     return `https://music.apple.com/${kind === "track" ? "song" : kind}/${id}`;
+  }
+  if (provider === "soundcloud") {
+    return `https://soundcloud.com/${kind === "artist" ? "users" : kind === "playlist" ? "playlists" : "tracks"}/${id}`;
   }
   if (kind === "track") return `https://music.youtube.com/watch?v=${id}`;
   if (kind === "artist") return `https://music.youtube.com/channel/${id}`;
@@ -480,7 +484,7 @@ export function ContextMenu() {
             e.preventDefault();
             e.stopPropagation();
           }}
-          className="fixed z-[100] w-[232px] p-1.5 rounded-xl bg-[#141418]/95 border border-white/10 shadow-[0_18px_48px_rgba(0,0,0,0.72)] origin-top-left"
+          className="fixed z-[100] w-[232px] p-1.5 rounded-xl bg-[var(--bg-elevated)] border border-white/10 shadow-[0_18px_48px_rgba(0,0,0,0.72)] origin-top-left"
         >
           {contextMenu.kind === "track"
             ? renderTrackOptions(

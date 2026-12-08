@@ -1,4 +1,5 @@
 pub mod apple;
+pub mod soundcloud;
 pub mod spotify;
 pub mod youtube;
 
@@ -17,6 +18,8 @@ pub enum ProviderKind {
     Spotify,
     #[serde(alias = "apple", alias = "apple_music", alias = "appleMusic")]
     AppleMusic,
+    #[serde(rename = "soundcloud", alias = "soundCloud", alias = "sound_cloud")]
+    SoundCloud,
 }
 
 impl ProviderKind {
@@ -25,6 +28,7 @@ impl ProviderKind {
             ProviderKind::YouTubeMusic => "youtube",
             ProviderKind::Spotify => "spotify",
             ProviderKind::AppleMusic => "apple",
+            ProviderKind::SoundCloud => "soundcloud",
         }
     }
 
@@ -32,6 +36,7 @@ impl ProviderKind {
         match key.trim().to_ascii_lowercase().as_str() {
             "spotify" => ProviderKind::Spotify,
             "apple" | "applemusic" | "apple_music" => ProviderKind::AppleMusic,
+            "soundcloud" | "sound_cloud" => ProviderKind::SoundCloud,
             _ => ProviderKind::YouTubeMusic,
         }
     }
@@ -41,6 +46,7 @@ impl ProviderKind {
             ProviderKind::YouTubeMusic => "YouTube Music",
             ProviderKind::Spotify => "Spotify",
             ProviderKind::AppleMusic => "Apple Music",
+            ProviderKind::SoundCloud => "SoundCloud",
         }
     }
 }

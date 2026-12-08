@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDownToLine, Check, Clock3, Pause, Play, Shuffle, X } from "lucide-react";
 import { MotionStaggerItem } from "../components/MotionStagger";
 import { TrackCover } from "../components/TrackCover";
@@ -187,7 +187,9 @@ export function PlaylistView({ mode, id, initialTitle }: PlaylistViewProps) {
             )}
             {mode === "album" && album?.year && <span>• {album.year}</span>}
             <span>• {tracks.length} canciones</span>
-            {durationText && <span>• {durationText}</span>}
+            {durationText && !/cancion|song/i.test(durationText) && (
+              <span>• {durationText}</span>
+            )}
           </div>
 
           <div className="flex items-center gap-3 pt-2 flex-wrap">

@@ -887,18 +887,50 @@ impl SpotifyProvider {
                 avatar_url = Some(av.to_string());
             }
             if let Some(prod) = me.pointer("/account/product").and_then(|v| v.as_str()) {
-                is_premium = prod.eq_ignore_ascii_case("premium");
+                is_premium = prod.to_ascii_lowercase().contains("premium");
             }
         }
 
         if let Ok(ps) = self.spclient_get("/melody/v1/product_state").await {
-            if let Some(t) = ps.get("type").and_then(|v| v.as_str()) {
-                is_premium = t.eq_ignore_ascii_case("premium");
-            } else if let Some(s) = ps.get("catalogue").and_then(|v| v.as_str()) {
-                is_premium = s.eq_ignore_ascii_case("premium");
-            } else if let Some(rules) = ps.get("streaming-rules").and_then(|v| v.as_str()) {
-                if rules.contains("shuffle-mode") {
-                    is_premium = false;
+            let type_prem = ps
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.to_ascii_lowercase().contains("premium"));
+            let cat_prem = ps
+                .get("catalogue")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("premium"));
+            let on_demand = ps
+                .get("on-demand")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if type_prem || cat_prem || on_demand {
+                is_premium = true;
+            } else if ps
+                .get("streaming-rules")
+                .and_then(|v| v.as_str())
+                .is_some_and(|rules| rules.contains("shuffle-mode"))
+            {
+                is_premium = false;
+            }
+        }
+
+        if !is_premium {
+            if let Ok((token, _, _)) = self.ensure_valid_token().await {
+                if let Ok(resp) = self
+                    .http
+                    .get("https://api.spotify.com/v1/me")
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                {
+                    if let Ok(me_val) = resp.json::<Value>().await {
+                        if let Some(prod) = me_val.get("product").and_then(|v| v.as_str()) {
+                            if prod.to_ascii_lowercase().contains("premium") {
+                                is_premium = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2006,7 +2038,7 @@ pub async fn start_spotify_login(app: AppHandle, provider: SpotifyProvider) -> R
         let is_prem = latest
             .product
             .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("premium"));
+            .is_some_and(|p| p.to_ascii_lowercase().contains("premium"));
         let plan = if is_prem { "Premium" } else { "Gratis" }.to_string();
         let disp = latest
             .display_name

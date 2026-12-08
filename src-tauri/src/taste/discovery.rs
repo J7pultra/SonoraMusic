@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use crate::innertube::InnerTubeClient;
 use crate::models::{Chip, HomeSection, MediaItem, Track};
 use crate::providers::apple::AppleMusicProvider;
+use crate::providers::soundcloud::SoundCloudProvider;
 use crate::providers::spotify::SpotifyProvider;
 use crate::providers::{MusicProvider, ProviderKind};
 use crate::taste::engine::{
@@ -632,6 +633,48 @@ impl TasteDiscovery {
         out
     }
 
+    async fn expand_soundcloud_seed(
+        &self,
+        soundcloud: &SoundCloudProvider,
+        seed: &SeedCandidate,
+    ) -> Vec<Track> {
+        let cache_key = format!(
+            "sc:{}:{}",
+            seed.track_id.as_deref().unwrap_or(""),
+            normalize_artist_key(&seed.artist_name)
+        );
+        if let Some(cached) = self.get_cached_expansion(&cache_key).await {
+            return cached;
+        }
+
+        let mut out = Vec::new();
+        if let Some(ref tid) = seed.track_id {
+            if let Ok(related) = soundcloud.get_related_tracks(tid, 25).await {
+                out.extend(related);
+            }
+        }
+        if out.is_empty() {
+            if let Some(ref aid) = seed.artist_id {
+                if let Ok(artist) = soundcloud.get_artist(aid).await {
+                    out.extend(artist.top_songs);
+                }
+            }
+        }
+        if out.is_empty() && !seed.artist_name.is_empty() {
+            if let Ok(res) = soundcloud.search(&seed.artist_name).await {
+                if let Some(first) = res.tracks.first() {
+                    if let Ok(related) = soundcloud.get_related_tracks(&first.id, 25).await {
+                        out.extend(related);
+                    }
+                }
+                out.extend(res.tracks);
+            }
+        }
+
+        self.put_cached_expansion(cache_key, out.clone()).await;
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn generate_personalized_home(
         &self,
@@ -639,6 +682,7 @@ impl TasteDiscovery {
         innertube: &InnerTubeClient,
         spotify: &SpotifyProvider,
         apple: &AppleMusicProvider,
+        soundcloud: &SoundCloudProvider,
         mood_params: Option<String>,
         mood_label: Option<String>,
     ) -> Result<PersonalizedHomePayload, String> {
@@ -727,6 +771,32 @@ impl TasteDiscovery {
                 }
                 (secs, None, default_mood_chips())
             }
+            ProviderKind::SoundCloud => {
+                let mut secs = soundcloud.get_home().await.unwrap_or_default();
+                if let Some(ref label) = mood_label {
+                    let kw = mood_search_keywords(label);
+                    if let Ok(res) = soundcloud.search(kw).await {
+                        if !res.tracks.is_empty() {
+                            let items = res
+                                .tracks
+                                .into_iter()
+                                .take(12)
+                                .map(|t| track_to_media_item(&t))
+                                .collect();
+                            secs.insert(
+                                0,
+                                HomeSection {
+                                    title: format!("Estado de ánimo: {label}"),
+                                    strapline: Some("SoundCloud".to_string()),
+                                    items,
+                                    is_quick_picks: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                (secs, None, default_mood_chips())
+            }
         };
 
         // Extract fallback tracks from provider home sections and liked tracks if cold start
@@ -740,6 +810,7 @@ impl TasteDiscovery {
             let liked = match provider {
                 ProviderKind::Spotify => spotify.get_liked_tracks().await.unwrap_or_default(),
                 ProviderKind::AppleMusic => apple.get_liked_tracks().await.unwrap_or_default(),
+                ProviderKind::SoundCloud => soundcloud.get_liked_tracks().await.unwrap_or_default(),
                 ProviderKind::YouTubeMusic => Vec::new(),
             };
             fallback_tracks.extend(liked);
@@ -753,6 +824,7 @@ impl TasteDiscovery {
                 ProviderKind::YouTubeMusic => self.expand_youtube_seed(innertube, seed).await,
                 ProviderKind::Spotify => self.expand_spotify_seed(spotify, seed).await,
                 ProviderKind::AppleMusic => self.expand_apple_seed(apple, seed).await,
+                ProviderKind::SoundCloud => self.expand_soundcloud_seed(soundcloud, seed).await,
             };
             if !tracks.is_empty() {
                 expanded_by_seed.push((seed.clone(), tracks));

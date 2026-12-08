@@ -171,6 +171,7 @@ function streamKeyForTrack(track: Track): string {
   const prov = trackProvider(track);
   if (prov === "spotify") return `spotify/${track.id}`;
   if (prov === "apple") return `apple/${track.id}`;
+  if (prov === "soundcloud") return `soundcloud/${track.id}`;
   return track.id;
 }
 
@@ -349,9 +350,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         set({ isPlaying: playing, loadingTrackId: null });
         const tr = get().currentTrack();
         syncSystemPlayback(tr, playing, audioEngine.getCurrentTime(), get().duration, true);
-        if (playing && tr && trackProvider(tr) === "spotify") {
+        if (
+          playing &&
+          tr &&
+          (trackProvider(tr) === "spotify" || trackProvider(tr) === "soundcloud")
+        ) {
           void api
-            .getTrackQualityBadge(tr.id, "spotify")
+            .getTrackQualityBadge(tr.id, trackProvider(tr))
             .then((badge) => {
               if (badge && get().currentTrack()?.id === tr.id) {
                 set({ currentQualityBadge: badge });
@@ -582,7 +587,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           ? useLibraryStore.getState().allStatuses.apple.account?.isPremium
             ? "256k AAC"
             : "160k OPUS"
-          : null);
+          : prov === "soundcloud"
+            ? useLibraryStore.getState().allStatuses.soundcloud.account?.isPremium
+              ? "256K AAC"
+              : "128K MP3"
+            : null);
 
     set({
       queue: nextQueue,

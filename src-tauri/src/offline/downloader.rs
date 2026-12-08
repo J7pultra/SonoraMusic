@@ -21,6 +21,7 @@ use crate::offline::models::{
 };
 use crate::offline::storage::{sanitize_id, OfflineStore};
 use crate::offline::ytdlp::download_track_with_ytdlp;
+use crate::providers::soundcloud::{SoundCloudProvider, SoundCloudStreamInfo};
 use crate::providers::ProviderKind;
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,7 @@ impl OfflineDownloader {
         store: OfflineStore,
         resolver: StreamResolver,
         innertube: InnerTubeClient,
+        soundcloud: SoundCloudProvider,
         runtime_handle: tokio::runtime::Handle,
     ) -> Self {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<WorkerSignal>();
@@ -156,6 +158,7 @@ impl OfflineDownloader {
                     &store,
                     &resolver,
                     &innertube,
+                    &soundcloud,
                     &state,
                     &mut signal_rx,
                     &mut pause_rx,
@@ -462,6 +465,7 @@ async fn process_single_job(
     store: &OfflineStore,
     resolver: &StreamResolver,
     innertube: &InnerTubeClient,
+    soundcloud: &SoundCloudProvider,
     state: &Arc<Mutex<InternalQueueState>>,
     signal_rx: &mut mpsc::UnboundedReceiver<WorkerSignal>,
     pause_rx: &mut watch::Receiver<bool>,
@@ -496,6 +500,139 @@ async fn process_single_job(
             .account
             .as_ref()
             .is_some_and(|a| a.is_premium);
+
+    // Route 1b: SoundCloud direct progressive MP3/AAC download (fast, no yt-dlp needed)
+    if track.provider == ProviderKind::SoundCloud {
+        if let Ok(SoundCloudStreamInfo::DirectProgressive {
+            url,
+            quality_badge,
+            content_type,
+        }) = soundcloud.resolve_stream_info(video_id).await
+        {
+            if let Ok(resp) = http.get(&url).send().await {
+                if resp.status().is_success() {
+                    let ext = if content_type.contains("mp4") || content_type.contains("aac") {
+                        "m4a"
+                    } else {
+                        "mp3"
+                    };
+                    let total_bytes = resp.content_length().unwrap_or(0);
+                    let part_path = store.part_file_path(video_id);
+                    if let Some(parent) = part_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(mut file) = File::create(&part_path).await {
+                        let mut stream = resp.bytes_stream();
+                        let mut downloaded = 0u64;
+                        let mut last_emit = Instant::now();
+                        let mut failed = false;
+                        while let Some(chunk) = stream.next().await {
+                            if *pause_rx.borrow()
+                                || state.lock().await.cancelled_ids.contains(video_id)
+                            {
+                                let _ = fs::remove_file(&part_path);
+                                return JobOutcome::Cancelled;
+                            }
+                            match chunk {
+                                Ok(bytes) => {
+                                    if file.write_all(&bytes).await.is_err() {
+                                        failed = true;
+                                        break;
+                                    }
+                                    downloaded += bytes.len() as u64;
+                                    if last_emit.elapsed() >= Duration::from_millis(250) {
+                                        emit_progress(
+                                            app,
+                                            state,
+                                            make_progress(
+                                                video_id,
+                                                &track.title,
+                                                &artist_str,
+                                                downloaded,
+                                                total_bytes.max(downloaded),
+                                                "downloading",
+                                            ),
+                                        )
+                                        .await;
+                                        last_emit = Instant::now();
+                                    }
+                                }
+                                Err(_) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !failed && file.flush().await.is_ok() {
+                            drop(file);
+                            let safe_id = sanitize_id(video_id);
+                            let audio_filename = format!("{safe_id}.{ext}");
+                            let final_path = store.audio_file_path(&audio_filename);
+                            if fs::rename(&part_path, &final_path).is_ok() {
+                                emit_progress(
+                                    app,
+                                    state,
+                                    make_progress(
+                                        video_id,
+                                        &track.title,
+                                        &artist_str,
+                                        downloaded,
+                                        downloaded,
+                                        "completed",
+                                    ),
+                                )
+                                .await;
+                                let has_cover =
+                                    download_cover(http, store, video_id, &track.thumbnail_url)
+                                        .await;
+                                let has_lyrics =
+                                    download_lyrics(innertube, store, track, &artist_str).await;
+                                let album_str = track
+                                    .album
+                                    .as_ref()
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_default();
+                                let bitrate_kbps = if quality_badge.contains("256") {
+                                    256
+                                } else {
+                                    128
+                                };
+                                let offline_track = OfflineTrack {
+                                    id: video_id.clone(),
+                                    title: track.title.clone(),
+                                    artist: artist_str.clone(),
+                                    album: album_str,
+                                    duration_sec: track.duration_seconds,
+                                    audio_filename,
+                                    mime_type: content_type,
+                                    file_size_bytes: downloaded,
+                                    bitrate_kbps,
+                                    quality_badge,
+                                    has_cover,
+                                    has_lyrics,
+                                    downloaded_at: unix_timestamp_secs(),
+                                    playlist_ids: Vec::new(),
+                                    saved_individually: job.saved_individually,
+                                };
+                                if store
+                                    .upsert_track(
+                                        offline_track,
+                                        job.playlist_id.as_deref(),
+                                        job.saved_individually,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    return JobOutcome::Completed { skipped: false };
+                                }
+                            }
+                        }
+                        let _ = fs::remove_file(&part_path);
+                    }
+                }
+            }
+        }
+    }
 
     // Route 2: Free accounts (YTM Free) or DRM platforms (Spotify / Apple Music) use silent yt-dlp matching
     if !is_ytm_premium {

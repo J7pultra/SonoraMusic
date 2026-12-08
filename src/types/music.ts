@@ -145,6 +145,7 @@ export interface AllProviderStatuses {
   youtube: AuthStatus;
   spotify: AuthStatus;
   apple: AuthStatus;
+  soundcloud: AuthStatus;
 }
 
 export interface AppleTokensPayload {
@@ -164,13 +165,15 @@ export interface LibraryData {
 export type AudioQuality = "high" | "medium" | "low";
 export type MixMode = "normal" | "smooth" | "dj";
 export type DynamicIslandMode = "on_background" | "on_minimize" | "always" | "off";
-export type ProviderKind = "youtube" | "spotify" | "apple";
+export type ProviderKind = "youtube" | "spotify" | "apple" | "soundcloud";
 export type RawProviderKind =
   | ProviderKind
   | "youTubeMusic"
   | "youtube_music"
   | "appleMusic"
-  | "apple_music";
+  | "apple_music"
+  | "soundCloud"
+  | "sound_cloud";
 export type ThemeKind = ProviderKind;
 export type ThemePreference = "auto" | ThemeKind;
 export type PerformanceMode = "auto" | "normal" | "light";
@@ -197,6 +200,7 @@ export function normalizeProviderKind(raw?: string | null): ProviderKind {
   const k = (raw ?? "").trim().toLowerCase();
   if (k === "spotify") return "spotify";
   if (k === "apple" || k === "applemusic" || k === "apple_music") return "apple";
+  if (k === "soundcloud" || k === "sound_cloud") return "soundcloud";
   return "youtube";
 }
 

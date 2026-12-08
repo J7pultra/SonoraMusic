@@ -231,7 +231,7 @@ function MainApp() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.96 }}
             transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-[#18181f]/95 border border-white/[0.12] text-xs font-medium text-zinc-100 shadow-2xl z-50 pointer-events-none"
+            className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-[var(--bg-elevated)] border border-white/[0.12] text-xs font-medium text-zinc-100 shadow-2xl z-50 pointer-events-none"
           >
             {toast}
           </motion.div>

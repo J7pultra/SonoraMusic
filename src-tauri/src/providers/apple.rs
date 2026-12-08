@@ -210,16 +210,26 @@ impl AppleMusicProvider {
         if let Ok(sub_val) = self.amp_get("/me/account/subscription").await {
             let active = sub_val
                 .get("data")
-                .and_then(|d| d.get("active"))
+                .and_then(|d| {
+                    d.get("active").or_else(|| {
+                        d.as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|x| x.get("active"))
+                    })
+                })
                 .or_else(|| sub_val.get("active"))
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false);
             let serialized = sub_val.to_string().to_lowercase();
-            if active || serialized.contains("\"active\":true") {
+            if active
+                || serialized.contains("\"active\":true")
+                || serialized.contains("\"active\": true")
+            {
                 is_premium = true;
                 plan_label = "Premium".to_string();
             }
-        } else if self.amp_get("/me/library/songs?limit=1").await.is_ok() {
+        }
+        if !is_premium && self.amp_get("/me/library/songs?limit=1").await.is_ok() {
             // If library endpoint succeeds with Apple Music Cloud Library access, subscription is active
             is_premium = true;
             plan_label = "Premium".to_string();

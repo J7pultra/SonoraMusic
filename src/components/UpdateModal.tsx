@@ -71,7 +71,7 @@ export function UpdateModal() {
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
-            className="w-full max-w-md rounded-2xl bg-[#141418] border border-white/10 p-6 shadow-2xl space-y-4 text-zinc-100"
+            className="w-full max-w-md rounded-2xl bg-[var(--bg-elevated)] border border-white/10 p-6 shadow-2xl space-y-4 text-zinc-100"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">

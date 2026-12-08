@@ -79,6 +79,8 @@ pub async fn open_login_window(
     tauri::async_runtime::spawn(async move {
         // Wait briefly for clear_all_browsing_data to settle before polling cookies
         tokio::time::sleep(Duration::from_millis(750)).await;
+        let mut ytm_landed_at: Option<tokio::time::Instant> = None;
+
         while !done_flag.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(450)).await;
 
@@ -100,6 +102,10 @@ pub async fn open_login_window(
                 continue;
             }
 
+            if current_is_ytm && ytm_landed_at.is_none() {
+                ytm_landed_at = Some(tokio::time::Instant::now());
+            }
+
             let win_for_thread = login_win.clone();
             let (tx, rx) = tokio::sync::oneshot::channel::<Option<AuthSession>>();
 
@@ -113,6 +119,21 @@ pub async fn open_login_window(
             }
 
             if let Ok(Some(session)) = rx.await {
+                let has_session_cc = session.cookies.contains_key("SIDCC")
+                    || session.cookies.contains_key("__Secure-1PSIDCC")
+                    || session.cookies.contains_key("__Secure-3PSIDCC")
+                    || session.cookies.contains_key("LOGIN_INFO");
+                let settled = ytm_landed_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                    .unwrap_or(false);
+                let fallback_elapsed = ytm_landed_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(5500))
+                    .unwrap_or(false);
+
+                if !((has_session_cc && settled) || fallback_elapsed) {
+                    continue;
+                }
+
                 if done_flag
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
@@ -131,6 +152,83 @@ pub async fn open_login_window(
     });
 
     Ok(())
+}
+
+/// Refreshes YouTube Music cookies silently using the persisted `google_webview` profile
+/// when `SIDCC` / `LOGIN_INFO` / `PSIDTS` were missed or rotated.
+pub async fn refresh_ytm_cookies_hidden(
+    app: AppHandle,
+    shared_auth: SharedAuth,
+) -> Result<bool, String> {
+    const REFRESH_LABEL: &str = "google-refresh";
+    if let Some(old) = app.get_webview_window(REFRESH_LABEL) {
+        let _ = old.destroy();
+    }
+
+    let data_dir = google_webview_dir()?;
+    let target_url = Url::parse("https://music.youtube.com/")
+        .map_err(|e| format!("Invalid YTM refresh URL: {e}"))?;
+
+    let win = WebviewWindowBuilder::new(&app, REFRESH_LABEL, WebviewUrl::External(target_url))
+        .title("Sonora YTM Refresh")
+        .inner_size(800.0, 600.0)
+        .visible(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .data_directory(data_dir)
+        .build()
+        .map_err(|e| format!("Failed creating hidden YTM refresh window: {e}"))?;
+
+    let mut refreshed: Option<AuthSession> = None;
+    for step in 0..10 {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let Some(cur_win) = app.get_webview_window(REFRESH_LABEL) else {
+            break;
+        };
+        let is_ytm = cur_win
+            .url()
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h == "music.youtube.com"))
+            .unwrap_or(false);
+        if !is_ytm {
+            continue;
+        }
+        let win_clone = cur_win.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<AuthSession>>();
+        if app
+            .run_on_main_thread(move || {
+                let _ = tx.send(extract_ytm_session(&win_clone));
+            })
+            .is_err()
+        {
+            break;
+        }
+        if let Ok(Some(sess)) = rx.await {
+            let has_cc = sess.cookies.contains_key("SIDCC")
+                || sess.cookies.contains_key("__Secure-1PSIDCC")
+                || sess.cookies.contains_key("__Secure-3PSIDCC")
+                || sess.cookies.contains_key("LOGIN_INFO");
+            refreshed = Some(sess);
+            if has_cc && step >= 3 {
+                break;
+            }
+        }
+    }
+
+    let _ = win.destroy();
+
+    let Some(mut fresh) = refreshed else {
+        return Ok(false);
+    };
+
+    let mut guard = shared_auth.write().await;
+    for (k, v) in guard.cookies.iter() {
+        fresh.cookies.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    fresh.account = guard.account.clone();
+    *guard = fresh;
+    let _ = save_session(&guard);
+    Ok(true)
 }
 
 fn extract_ytm_session(window: &WebviewWindow) -> Option<AuthSession> {

@@ -170,7 +170,7 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
           {showSuggestions && suggestions.length > 0 && (
             <>
               <div className="fixed inset-0 z-20" onClick={() => setShowSuggestions(false)} />
-              <div className="absolute left-0 right-0 mt-1.5 rounded-2xl bg-[#18181f]/95 border border-white/[0.1] shadow-2xl py-2 z-30">
+              <div className="absolute left-0 right-0 mt-1.5 rounded-2xl bg-[var(--bg-elevated)] border border-white/[0.1] shadow-2xl py-2 z-30">
                 {suggestions.slice(0, 7).map((sug, idx) => (
                   <button
                     key={`${sug.text}-${idx}`}
@@ -242,7 +242,9 @@ export function SearchView({ initialQuery }: { initialQuery?: string }) {
             ? "Spotify"
             : activeProvider === "apple"
               ? "Apple Music"
-              : "YouTube Music"}
+              : activeProvider === "soundcloud"
+                ? "SoundCloud"
+                : "YouTube Music"}
           .
         </div>
       )}

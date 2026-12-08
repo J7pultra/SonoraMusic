@@ -1,21 +1,26 @@
-﻿import { useState } from "react";
+import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
+  CheckCircle2,
   Compass,
   Heart,
   History,
   Library,
   ListMusic,
+  Loader2,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
 } from "lucide-react";
+import { api, events } from "../lib/tauri";
 import { useLibraryStore } from "../store/useLibraryStore";
 import { useOfflineStore } from "../store/useOfflineStore";
 import { useUiStore } from "../store/useUiStore";
+import type { UpdateInfo } from "../types/music";
 import { TrackCover } from "./TrackCover";
 
 export function Sidebar() {
@@ -24,7 +29,55 @@ export function Sidebar() {
   const offlineCount = useOfflineStore((s) => s.tracks.length);
   const activeQueueCount = useOfflineStore((s) => s.queueCount);
   const [quickQuery, setQuickQuery] = useState("");
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [upToDate, setUpToDate] = useState(false);
   const route = currentRoute();
+
+  const runUpdateCheck = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await api.checkForUpdates();
+      if (info.currentVersion) {
+        setAppVersion(info.currentVersion);
+      }
+      if (info.available) {
+        setUpdateInfo(info);
+        setUpToDate(false);
+      } else {
+        setUpdateInfo(null);
+        setUpToDate(true);
+      }
+    } catch {
+      setUpToDate(false);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  useEffect(() => {
+    void api
+      .getAppVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+    void runUpdateCheck();
+
+    const unlisten = events.onUpdateAvailable((info) => {
+      if (info.currentVersion) {
+        setAppVersion(info.currentVersion);
+      }
+      if (info.available) {
+        setUpdateInfo(info);
+        setUpToDate(false);
+      }
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const navItems = [
     { id: "home" as const, label: "Escuchar ahora", icon: Sparkles },
@@ -298,6 +351,88 @@ export function Sidebar() {
           />
           {!sidebarCollapsed && <span className="relative z-10">Ajustes</span>}
         </motion.button>
+
+        {/* Version & GitHub Auto-Update Badge */}
+        {!sidebarCollapsed ? (
+          <button
+            type="button"
+            onClick={() => {
+              if (updateInfo?.available) {
+                window.dispatchEvent(
+                  new CustomEvent("sonora:update_available", { detail: updateInfo }),
+                );
+              } else {
+                void runUpdateCheck();
+              }
+            }}
+            title={
+              updateInfo?.available
+                ? `Actualizar a v${updateInfo.latestVersion} desde GitHub Releases`
+                : "Comprobar actualizaciones en GitHub Releases"
+            }
+            className={`mt-1.5 w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11px] transition-colors border ${
+              updateInfo?.available
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)] hover:brightness-110"
+                : "bg-white/[0.025] border-white/[0.06] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
+            }`}
+          >
+            <span className="font-mono font-medium tabular-nums truncate">
+              {appVersion ? `v${appVersion}` : "v..."}
+            </span>
+            {checkingUpdate ? (
+              <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400 shrink-0">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Buscando</span>
+              </span>
+            ) : updateInfo?.available ? (
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold shrink-0">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+                <span>v{updateInfo.latestVersion}</span>
+              </span>
+            ) : upToDate ? (
+              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-400/90 shrink-0">
+                <CheckCircle2 className="w-3 h-3" />
+                <span>Al día</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400 shrink-0">
+                <RefreshCw className="w-3 h-3" />
+                <span>Verificar</span>
+              </span>
+            )}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              if (updateInfo?.available) {
+                window.dispatchEvent(
+                  new CustomEvent("sonora:update_available", { detail: updateInfo }),
+                );
+              } else {
+                void runUpdateCheck();
+              }
+            }}
+            title={
+              updateInfo?.available
+                ? `Sonora v${appVersion} — Nueva v${updateInfo.latestVersion} disponible`
+                : upToDate
+                  ? `Sonora v${appVersion} — Última versión`
+                  : `Sonora v${appVersion || "..."} — Comprobar actualizaciones`
+            }
+            className={`mt-1.5 w-full py-1 rounded-md text-[10px] font-mono tabular-nums flex items-center justify-center transition-colors ${
+              updateInfo?.available
+                ? "text-[var(--accent-text)] bg-[var(--accent-soft)]"
+                : "text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.05]"
+            }`}
+          >
+            {updateInfo?.available ? (
+              <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+            ) : (
+              <span>{appVersion ? `v${appVersion}` : "..."}</span>
+            )}
+          </button>
+        )}
       </div>
     </aside>
   );

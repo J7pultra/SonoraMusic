@@ -22,7 +22,7 @@ export function AppearanceModal() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 10 }}
             transition={{ duration: 0.2 }}
-            className="w-full max-w-md rounded-2xl bg-[#141418] border border-white/10 p-6 shadow-2xl space-y-5 text-white"
+            className="w-full max-w-md rounded-2xl bg-[var(--bg-elevated)] border border-white/10 p-6 shadow-2xl space-y-5 text-white"
           >
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -73,6 +73,7 @@ export function AppearanceModal() {
               {/* Modo Oscuro */}
               <button
                 type="button"
+                data-keep-dark="true"
                 onClick={() => chooseColorMode("dark")}
                 className={`group text-left rounded-2xl p-4 border transition-all flex flex-col gap-3 ${
                   colorMode === "dark"

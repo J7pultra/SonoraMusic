@@ -9,7 +9,8 @@ pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 pub const WEB_REMIX_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// Generates `SAPISIDHASH {timestamp}_{sha1_hex}` for YouTube InnerTube authenticated requests.
+/// Generates `SAPISIDHASH` (and `SAPISID1PHASH`/`SAPISID3PHASH` when 1P/3P APISID cookies exist)
+/// for YouTube InnerTube authenticated requests.
 pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> String {
     let payload = format!("{timestamp_secs} {sapisid} {origin}");
     let mut hasher = Sha1::new();
@@ -17,6 +18,14 @@ pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> 
     let digest = hasher.finalize();
     let hash_hex = hex::encode(digest);
     format!("SAPISIDHASH {timestamp_secs}_{hash_hex}")
+}
+
+fn compute_sapisid_scheme(scheme: &str, key: &str, origin: &str, ts: u64) -> String {
+    let payload = format!("{ts} {key} {origin}");
+    let mut hasher = Sha1::new();
+    hasher.update(payload.as_bytes());
+    let hash_hex = hex::encode(hasher.finalize());
+    format!("{scheme} {ts}_{hash_hex}")
 }
 
 pub fn unix_timestamp_secs() -> u64 {
@@ -51,9 +60,19 @@ pub fn build_ytm_headers(session: &AuthSession) -> HeaderMap {
         if let Ok(val) = HeaderValue::from_str(&cookie_str) {
             headers.insert(COOKIE, val);
         }
+        let ts = unix_timestamp_secs();
+        let mut auth_parts = Vec::new();
         if let Some(sapisid) = session.sapisid_value() {
-            let auth = compute_sapisidhash(sapisid, YTM_ORIGIN, unix_timestamp_secs());
-            if let Ok(val) = HeaderValue::from_str(&auth) {
+            auth_parts.push(compute_sapisid_scheme("SAPISIDHASH", sapisid, YTM_ORIGIN, ts));
+        }
+        if let Some(p1) = session.cookies.get("__Secure-1PAPISID").filter(|v| !v.is_empty()) {
+            auth_parts.push(compute_sapisid_scheme("SAPISID1PHASH", p1, YTM_ORIGIN, ts));
+        }
+        if let Some(p3) = session.cookies.get("__Secure-3PAPISID").filter(|v| !v.is_empty()) {
+            auth_parts.push(compute_sapisid_scheme("SAPISID3PHASH", p3, YTM_ORIGIN, ts));
+        }
+        if !auth_parts.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&auth_parts.join(" ")) {
                 headers.insert(AUTHORIZATION, val);
             }
         }

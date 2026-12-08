@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sonora",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "identifier": "com.sonora.ytm",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -28,7 +28,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' http://127.0.0.1:* https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.googleusercontent.com; script-src 'self' https://js-cdn.music.apple.com; media-src 'self' http://127.0.0.1:* blob: https://*.apple.com https://*.mzstatic.com; img-src 'self' data: blob: http://127.0.0.1:* https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.googleusercontent.com https://*.googleusercontent.com https://*.ggpht.com https://*.mzstatic.com https://*.scdn.co https://i.scdn.co https://*.spotifycdn.com; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://amp-api.music.apple.com https://*.music.apple.com https://*.apple.com https://api.spotify.com https://accounts.spotify.com"
+      "csp": "default-src 'self' http://127.0.0.1:* https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.googleusercontent.com; script-src 'self' https://js-cdn.music.apple.com; media-src 'self' http://127.0.0.1:* blob: https://*.apple.com https://*.mzstatic.com; img-src 'self' data: blob: http://127.0.0.1:* https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.googleusercontent.com https://*.googleusercontent.com https://*.ggpht.com https://*.gstatic.com https://www.gstatic.com https://*.mzstatic.com https://*.scdn.co https://i.scdn.co https://*.spotifycdn.com https://*.sndcdn.com; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://amp-api.music.apple.com https://*.music.apple.com https://*.apple.com https://api.spotify.com https://accounts.spotify.com"
     }
   },
   "bundle": {

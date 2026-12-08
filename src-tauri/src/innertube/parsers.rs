@@ -563,25 +563,39 @@ pub fn parse_account_menu(val: &Value) -> Option<UserAccount> {
             let mut is_premium = false;
             if let Some(secs) = sections {
                 let serialized = serde_json::to_string(secs).unwrap_or_default().to_lowercase();
-                if serialized.contains("music premium")
-                    || serialized.contains("youtube premium")
-                    || serialized.contains("music_premium")
-                    || serialized.contains("manage_membership")
+                let confirmed_premium_marker = serialized.contains("youtube_music_monochrome")
                     || serialized.contains("paid_membership")
-                    || serialized.contains("suscripción")
-                    || serialized.contains("premium")
+                    || serialized.contains("fepaid_memberships")
+                    || serialized.contains("spmanage_purchases")
+                    || serialized.contains("manage_membership")
+                    || serialized.contains("tus beneficios")
+                    || serialized.contains("beneficios de premium")
+                    || serialized.contains("your premium benefits")
+                    || serialized.contains("administrar membresía")
+                    || serialized.contains("gestionar suscripción")
+                    || serialized.contains("compras y suscripciones");
+                let looks_like_upsell = serialized.contains("get music premium")
+                    || serialized.contains("obtén music premium")
+                    || serialized.contains("suscribirse a music premium")
+                    || serialized.contains("suscríbete a music premium")
+                    || serialized.contains("hazte premium")
+                    || serialized.contains("join music premium")
+                    || serialized.contains("get youtube premium")
+                    || serialized.contains("obtén youtube premium")
+                    || serialized.contains("try music premium")
+                    || serialized.contains("pruébalo gratis")
+                    || serialized.contains("spunlimited")
+                    || serialized.contains("/music_premium");
+
+                if confirmed_premium_marker
+                    || (!looks_like_upsell
+                        && (serialized.contains("music premium")
+                            || serialized.contains("youtube premium")
+                            || serialized.contains("music_premium")
+                            || serialized.contains("suscripción")
+                            || serialized.contains("membresía")))
                 {
-                    let looks_like_upsell = serialized.contains("get music premium")
-                        || serialized.contains("obtén music premium")
-                        || serialized.contains("try music premium")
-                        || serialized.contains("pruébalo gratis");
-                    if !looks_like_upsell
-                        || serialized.contains("youtube_music_monochrome")
-                        || serialized.contains("paid_membership")
-                        || serialized.contains("manage_membership")
-                    {
-                        is_premium = true;
-                    }
+                    is_premium = true;
                 }
             }
 
@@ -1477,4 +1491,63 @@ fn parse_playlist_panel_video(r: &Value) -> Option<Track> {
         provider_uri: r.get("videoId").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_menu(item: Value) -> Value {
+        json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Huam" }] },
+                                    "channelHandle": { "runs": [{ "text": "@Huam7" }] }
+                                }
+                            },
+                            "sections": [{
+                                "multiPageMenuSectionRenderer": {
+                                    "items": [item]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn account_menu_rejects_spanish_upsell_and_detects_premium_benefits() {
+        let upsell = sample_menu(json!({
+            "compactLinkRenderer": {
+                "icon": { "iconType": "UNLIMITED" },
+                "title": { "runs": [{ "text": "Suscribirse a Music Premium" }] },
+                "navigationEndpoint": {
+                    "browseEndpoint": { "browseId": "SPunlimited", "canonicalBaseUrl": "/music_premium" }
+                }
+            }
+        }));
+        let acc_free = parse_account_menu(&upsell).expect("account");
+        assert!(!acc_free.is_premium);
+        assert_eq!(acc_free.plan_label, "Gratis");
+
+        let paid = sample_menu(json!({
+            "compactLinkRenderer": {
+                "icon": { "iconType": "YOUTUBE_MUSIC_MONOCHROME" },
+                "title": { "runs": [{ "text": "Tus beneficios de Premium" }] },
+                "navigationEndpoint": {
+                    "browseEndpoint": { "browseId": "FEpaid_memberships" }
+                }
+            }
+        }));
+        let acc_prem = parse_account_menu(&paid).expect("account");
+        assert!(acc_prem.is_premium);
+        assert_eq!(acc_prem.plan_label, "Premium");
+    }
 }

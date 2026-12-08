@@ -67,6 +67,20 @@ pub fn apple_session_path() -> Result<PathBuf, String> {
     Ok(app_data_dir()?.join("apple_session.json"))
 }
 
+pub fn soundcloud_session_path() -> Result<PathBuf, String> {
+    Ok(app_data_dir()?.join("soundcloud_session.json"))
+}
+
+pub fn soundcloud_client_id_path() -> Result<PathBuf, String> {
+    Ok(app_data_dir()?.join("soundcloud_client_id.json"))
+}
+
+pub fn soundcloud_webview_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("soundcloud_webview");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create soundcloud_webview dir: {e}"))?;
+    Ok(dir)
+}
+
 pub fn taste_profile_path() -> Result<PathBuf, String> {
     Ok(app_data_dir()?.join("taste_profile.json"))
 }

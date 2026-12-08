@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowDownToLine,
@@ -332,7 +332,7 @@ export function TrackRow({
         {menuOpen && (
           <>
             <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
-            <div className="absolute right-0 top-8 w-52 rounded-xl bg-[#18181f]/95 border border-white/[0.1] shadow-2xl py-1.5 z-50 text-xs">
+            <div className="absolute right-0 top-8 w-52 rounded-xl bg-[var(--bg-elevated)] border border-white/[0.1] shadow-2xl py-1.5 z-50 text-xs">
               <button
                 onClick={() => {
                   setMenuOpen(false);

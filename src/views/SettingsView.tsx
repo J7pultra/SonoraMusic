@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AudioLines, ChevronDown, Crown, HardDrive, Keyboard, LogOut, MessageSquare, Sliders, Trash2, User, WifiOff } from "lucide-react";
+import { AudioLines, ChevronDown, Crown, HardDrive, Keyboard, LogOut, MessageSquare, Moon, Sliders, Sun, Trash2, User, WifiOff } from "lucide-react";
 import { EQ_FREQUENCIES } from "../lib/audioEngine";
 import { api, events } from "../lib/tauri";
 import { useLibraryStore } from "../store/useLibraryStore";
@@ -23,6 +23,7 @@ const PLATFORM_CARDS: Array<{ id: ProviderKind; label: string; dot: string }> = 
   { id: "youtube", label: "YouTube Music", dot: "#f43f5e" },
   { id: "spotify", label: "Spotify", dot: "#1ed760" },
   { id: "apple", label: "Apple Music", dot: "#fa2d48" },
+  { id: "soundcloud", label: "SoundCloud", dot: "#ff5500" },
 ];
 
 const EQ_PRESETS: Record<string, number[]> = {
@@ -59,6 +60,8 @@ export function SettingsView() {
   const hardwareProfile = useThemeStore((s) => s.hardwareProfile);
   const setHardwareProfile = useThemeStore((s) => s.setHardwareProfile);
   const effectivePerf = useThemeStore((s) => s.effectivePerf());
+  const colorMode = useThemeStore((s) => s.colorMode);
+  const chooseColorMode = useThemeStore((s) => s.chooseColorMode);
 
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [localHw, setLocalHw] = useState<HardwareProfile | null>(hardwareProfile);
@@ -203,14 +206,16 @@ export function SettingsView() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-white/[0.06]">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-2 border-t border-white/[0.06]">
           {PLATFORM_CARDS.map((p) => {
             const st =
               p.id === "spotify"
                 ? allStatuses.spotify
                 : p.id === "apple"
                   ? allStatuses.apple
-                  : allStatuses.youtube;
+                  : p.id === "soundcloud"
+                    ? allStatuses.soundcloud
+                    : allStatuses.youtube;
             const isActive = activeProvider === p.id;
             return (
               <div
@@ -285,7 +290,7 @@ export function SettingsView() {
                   onChange={(e) =>
                     setDraft({ ...draft, spotifyClientId: e.target.value })
                   }
-                  className="flex-1 h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
+                  className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
                 />
                 <button
                   onClick={() =>
@@ -325,7 +330,7 @@ export function SettingsView() {
                 audioQuality: e.target.value as AudioQuality,
               })
             }
-            className="h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.1] text-xs text-zinc-100 outline-none"
+            className="h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.1] text-xs text-zinc-100 outline-none"
           >
             <option value="high">Alta (256kbps Premium)</option>
             <option value="medium">Media (160kbps Opus)</option>
@@ -395,7 +400,7 @@ export function SettingsView() {
                   mixMode: e.target.value as MixMode,
                 })
               }
-              className="h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.1] text-xs text-zinc-100 outline-none"
+              className="h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.1] text-xs text-zinc-100 outline-none"
             >
               <option value="dj">Modo Mix DJ (Bass Swap)</option>
               <option value="smooth">Suave (Crossfade)</option>
@@ -681,7 +686,7 @@ export function SettingsView() {
                   onChange={(e) =>
                     setDraft({ ...draft, discordClientId: e.target.value })
                   }
-                  className="flex-1 h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
+                  className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
                 />
                 <button
                   onClick={() => void commitConfig(draft).then(() => showToast("Client ID actualizado"))}
@@ -703,7 +708,7 @@ export function SettingsView() {
               </div>
             </div>
 
-            <div className="inline-flex rounded-xl bg-[#1a1a22] border border-white/[0.08] p-1 shrink-0">
+            <div className="inline-flex rounded-xl bg-[var(--bg-control)] border border-white/[0.08] p-1 shrink-0">
               {(
                 [
                   { id: "auto", label: "Automático (Recomendado)" },
@@ -772,6 +777,42 @@ export function SettingsView() {
           )}
         </div>
 
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-white/[0.06]">
+          <div>
+            <div className="text-sm text-zinc-200">Modo de color</div>
+            <div className="text-xs text-zinc-400">
+              Cambia entre apariencia oscura y clara cuando quieras
+            </div>
+          </div>
+
+          <div className="inline-flex rounded-xl bg-[var(--bg-control)] border border-white/[0.08] p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => chooseColorMode("dark")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                colorMode === "dark"
+                  ? "bg-[var(--accent)] text-white shadow"
+                  : "text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              <Moon className="w-3.5 h-3.5" />
+              Oscuro
+            </button>
+            <button
+              type="button"
+              onClick={() => chooseColorMode("light")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                colorMode === "light"
+                  ? "bg-[var(--accent)] text-white shadow"
+                  : "text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              <Sun className="w-3.5 h-3.5" />
+              Claro
+            </button>
+          </div>
+        </div>
+
         <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
           <div>
             <div className="text-sm text-zinc-200">Apariencia y tema dinámico</div>
@@ -787,12 +828,13 @@ export function SettingsView() {
                 themePreference: e.target.value as ThemePreference,
               })
             }
-            className="h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.1] text-xs text-zinc-100 outline-none"
+            className="h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.1] text-xs text-zinc-100 outline-none"
           >
             <option value="auto">Automático según plataforma</option>
             <option value="youtube">Carmesí (YouTube Music)</option>
             <option value="spotify">Esmeralda (Spotify)</option>
             <option value="apple">Rubí (Apple Music)</option>
+            <option value="soundcloud">Naranja (SoundCloud)</option>
           </select>
         </div>
 
@@ -811,7 +853,7 @@ export function SettingsView() {
                 dynamicIslandMode: e.target.value as DynamicIslandMode,
               })
             }
-            className="h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.1] text-xs text-zinc-100 outline-none"
+            className="h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.1] text-xs text-zinc-100 outline-none"
           >
             <option value="on_background">Al cambiar de app o minimizar (Recomendado)</option>
             <option value="on_minimize">Solo al minimizar</option>
@@ -895,7 +937,7 @@ export function SettingsView() {
               onChange={(e) =>
                 setDraft({ ...draft, globalShortcut: e.target.value })
               }
-              className="flex-1 h-9 px-3 rounded-lg bg-[#1a1a22] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
+              className="flex-1 h-9 px-3 rounded-lg bg-[var(--bg-control)] border border-white/[0.08] text-xs text-zinc-200 font-mono outline-none focus:border-white/25"
             />
             <button
               onClick={() => void commitConfig(draft).then(() => showToast("Atajo global actualizado"))}
