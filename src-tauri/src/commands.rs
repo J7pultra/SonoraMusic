@@ -760,23 +760,23 @@ pub async fn prefetch_track(state: State<'_, AppState>, video_id: String) -> Res
         match kind {
             ProviderKind::YouTubeMusic => prefetch_next_track(proxy, video_id).await,
             ProviderKind::Spotify => {
-                if !spotify.is_premium_active().await {
+                if !spotify.is_premium_active().await || spotify.is_librespot_in_cooldown() {
                     if let Ok(meta) = spotify.get_track_info(&video_id).await {
                         let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                        let _ = proxy.bridge.match_track(&q).await;
+                        let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
                     }
                 }
             }
             ProviderKind::AppleMusic => {
                 if let Ok(meta) = apple.get_track_info(&video_id).await {
                     let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                    let _ = proxy.bridge.match_track(&q).await;
+                    let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
                 }
             }
             ProviderKind::SoundCloud => {
                 if let Ok(meta) = soundcloud.get_track_info(&video_id).await {
                     let q = crate::audio::BridgeTrackQuery::from_track(&meta);
-                    let _ = proxy.bridge.match_track(&q).await;
+                    let _ = proxy.bridge.resolve_audio_for_query(&q, false).await;
                 }
             }
         }

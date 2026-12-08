@@ -21,6 +21,7 @@ import { useUiStore } from "./useUiStore";
 let trackHasSeeked = false;
 let playbackReportedForTrackId: string | null = null;
 let completedRecordedForTrackId: string | null = null;
+let prefetchedNextForTrackId: string | null = null;
 
 function sendTasteSignal(kind: TasteSignalKind, track: Track) {
   void api.tasteRecordSignal({
@@ -246,6 +247,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const commitSwappedTrack = (targetIdx: number) => {
       const targetTrack = get().queue[targetIdx];
       if (!targetTrack) return;
+      prefetchedNextForTrackId = null;
+      playbackReportedForTrackId = null;
+      completedRecordedForTrackId = null;
+      trackHasSeeked = false;
       set({
         currentIndex: targetIdx,
         position: 0,
@@ -296,6 +301,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         if (tr && get().isPlaying) {
           syncSystemPlayback(tr, true, ct, get().duration, false);
           checkPlaybackMilestones(tr, ct, get().duration);
+          if (ct >= 2 && prefetchedNextForTrackId !== tr.id) {
+            prefetchedNextForTrackId = tr.id;
+            const nextIdx = resolveNextQueueIndex(get());
+            if (nextIdx !== null) {
+              const nextTrack = get().queue[nextIdx];
+              if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
+                void api.prefetchTrack(nextTrack.id);
+                audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
+              }
+            }
+          }
         }
       },
       onDurationChange: (dur) => {
@@ -348,6 +364,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         if (tr && get().isPlaying) {
           syncSystemPlayback(tr, true, ct, get().duration, false);
           checkPlaybackMilestones(tr, ct, get().duration);
+          if (ct >= 2 && prefetchedNextForTrackId !== tr.id) {
+            prefetchedNextForTrackId = tr.id;
+            const nextIdx = resolveNextQueueIndex(get());
+            if (nextIdx !== null) {
+              const nextTrack = get().queue[nextIdx];
+              if (nextTrack && !shouldUseAppleDrm(nextTrack)) {
+                void api.prefetchTrack(nextTrack.id);
+                audioEngine.preloadStandby(streamKeyForTrack(nextTrack));
+              }
+            }
+          }
         }
       },
       onDurationChange: (dur) => {
@@ -569,6 +596,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     trackHasSeeked = false;
     playbackReportedForTrackId = null;
     completedRecordedForTrackId = null;
+    prefetchedNextForTrackId = null;
 
     pendingSwapTargetIndex = null;
     let nextQueue = list && list.length > 0 ? [...list] : [track];

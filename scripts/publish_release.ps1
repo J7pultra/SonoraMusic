@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Auto,
     [string]$Version = "",
     [string]$Notes = ""
@@ -98,7 +98,8 @@ $releaseBody = @{
     prerelease       = $false
 } | ConvertTo-Json
 
-$release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$owner/$repo/releases" -Headers $headers -Body $releaseBody -ContentType "application/json"
+$utf8ReleaseBody = [System.Text.Encoding]::UTF8.GetBytes($releaseBody)
+$release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$owner/$repo/releases" -Headers $headers -Body $utf8ReleaseBody -ContentType "application/json; charset=utf-8"
 $uploadBase = $release.upload_url -replace '\{\?name,label\}$', ''
 
 foreach ($file in @($installer.FullName, $sumsPath)) {

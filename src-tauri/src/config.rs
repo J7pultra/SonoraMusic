@@ -121,6 +121,12 @@ pub fn bin_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn librespot_cache_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("librespot_cache");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create librespot_cache dir: {e}"))?;
+    Ok(dir)
+}
+
 pub fn load_config() -> AppConfig {
     let mut cfg: AppConfig = config_path()
         .map(|p| read_json_or_default(&p))

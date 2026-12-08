@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use regex::Regex;
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use url::Url;
 
 use crate::audio::cache::AudioCache;
@@ -26,6 +30,10 @@ use crate::providers::ProviderKind;
 const MATCH_CACHE_TTL_SECS: u64 = 30 * 24 * 3600;
 const VISITOR_DATA_TTL_SECS: u64 = 25 * 60;
 const URL_CACHE_DEFAULT_TTL_SECS: u64 = 1800;
+const LEVEL1_BREAKER_SECS: u64 = 20 * 60;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MIN_PROBE_BYTES: usize = 512;
+const PIPE_FIRST_CHUNK_MIN_BYTES: usize = 64 * 1024;
 
 const NEGATIVE_KEYWORDS: &[&str] = &[
     "live",
@@ -88,13 +96,16 @@ pub struct BridgeCandidate {
     pub duration_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ResolvedBridgeStream {
     LocalFile {
         path: PathBuf,
         mime_type: String,
         quality_badge: String,
         video_id: String,
+        source_label: String,
+        match_ms: u64,
+        resolve_ms: u64,
     },
     RemoteUrl {
         url: String,
@@ -103,8 +114,21 @@ pub enum ResolvedBridgeStream {
         bitrate: u64,
         expires_at: u64,
         user_agent: String,
+        extra_headers: HashMap<String, String>,
         quality_badge: String,
         video_id: String,
+        source_label: String,
+        match_ms: u64,
+        resolve_ms: u64,
+    },
+    LivePipe {
+        rx: mpsc::Receiver<Result<Bytes, Infallible>>,
+        mime_type: String,
+        quality_badge: String,
+        video_id: String,
+        source_label: String,
+        match_ms: u64,
+        resolve_ms: u64,
     },
 }
 
@@ -127,7 +151,9 @@ struct CachedBridgeStream {
     bitrate: u64,
     expires_at: u64,
     user_agent: String,
+    extra_headers: HashMap<String, String>,
     quality_badge: String,
+    source_label: String,
 }
 
 #[cfg(target_os = "windows")]
@@ -151,6 +177,7 @@ pub struct AnonymousAudioBridge {
     match_cache: Arc<RwLock<HashMap<String, CachedBridgeMatch>>>,
     url_cache: Arc<RwLock<HashMap<String, CachedBridgeStream>>>,
     in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    level1_breaker_until: Arc<AtomicU64>,
 }
 
 impl AnonymousAudioBridge {
@@ -186,7 +213,23 @@ impl AnonymousAudioBridge {
             match_cache: Arc::new(RwLock::new(initial_matches)),
             url_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            level1_breaker_until: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn is_level1_circuit_open(&self) -> bool {
+        self.level1_breaker_until.load(Ordering::Relaxed) > unix_timestamp_secs()
+    }
+
+    pub fn trip_level1_circuit_breaker(&self) {
+        self.level1_breaker_until
+            .store(unix_timestamp_secs() + LEVEL1_BREAKER_SECS, Ordering::Relaxed);
+        log_internal("bridge", "Level 1 circuit breaker OPEN for 20 minutes");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_level1_circuit_breaker(&self) {
+        self.level1_breaker_until.store(0, Ordering::Relaxed);
     }
 
     pub fn http(&self) -> &Client {
@@ -592,6 +635,7 @@ impl AnonymousAudioBridge {
     pub async fn resolve_audio_for_query(
         &self,
         query: &BridgeTrackQuery,
+        allow_pipe: bool,
     ) -> Result<ResolvedBridgeStream, String> {
         let cache_key = query.cache_key();
 
@@ -601,6 +645,9 @@ impl AnonymousAudioBridge {
                 mime_type: meta.mime_type,
                 quality_badge: "160K OPUS".to_string(),
                 video_id: query.track_id.clone(),
+                source_label: "cache".to_string(),
+                match_ms: 0,
+                resolve_ms: 0,
             });
         }
 
@@ -613,11 +660,16 @@ impl AnonymousAudioBridge {
                 mime_type: meta.mime_type,
                 quality_badge: "160K OPUS".to_string(),
                 video_id: query.track_id.clone(),
+                source_label: "cache".to_string(),
+                match_ms: 0,
+                resolve_ms: 0,
             });
         }
 
+        let t_match = Instant::now();
         let video_id = self.match_track(query).await?;
-        self.resolve_video_audio_locked(&video_id, &cache_key, false)
+        let match_ms = t_match.elapsed().as_millis() as u64;
+        self.resolve_video_audio_locked(&video_id, &cache_key, false, allow_pipe, match_ms)
             .await
     }
 
@@ -627,6 +679,7 @@ impl AnonymousAudioBridge {
         video_id: &str,
         cache_key: Option<&str>,
         force_ytdlp: bool,
+        allow_pipe: bool,
     ) -> Result<ResolvedBridgeStream, String> {
         let eff_key = cache_key
             .map(String::from)
@@ -639,6 +692,9 @@ impl AnonymousAudioBridge {
                     mime_type: meta.mime_type,
                     quality_badge: "160K OPUS".to_string(),
                     video_id: video_id.to_string(),
+                    source_label: "cache".to_string(),
+                    match_ms: 0,
+                    resolve_ms: 0,
                 });
             }
         }
@@ -653,11 +709,14 @@ impl AnonymousAudioBridge {
                     mime_type: meta.mime_type,
                     quality_badge: "160K OPUS".to_string(),
                     video_id: video_id.to_string(),
+                    source_label: "cache".to_string(),
+                    match_ms: 0,
+                    resolve_ms: 0,
                 });
             }
         }
 
-        self.resolve_video_audio_locked(video_id, &eff_key, force_ytdlp)
+        self.resolve_video_audio_locked(video_id, &eff_key, force_ytdlp, allow_pipe, 0)
             .await
     }
 
@@ -666,7 +725,10 @@ impl AnonymousAudioBridge {
         video_id: &str,
         cache_key: &str,
         force_ytdlp: bool,
+        allow_pipe: bool,
+        match_ms: u64,
     ) -> Result<ResolvedBridgeStream, String> {
+        let t_resolve = Instant::now();
         let now = unix_timestamp_secs();
         if !force_ytdlp {
             if let Some(cached) = self.url_cache.read().await.get(video_id).cloned() {
@@ -678,24 +740,21 @@ impl AnonymousAudioBridge {
                         bitrate: cached.bitrate,
                         expires_at: cached.expires_at,
                         user_agent: cached.user_agent,
+                        extra_headers: cached.extra_headers,
                         quality_badge: cached.quality_badge,
                         video_id: video_id.to_string(),
+                        source_label: cached.source_label,
+                        match_ms,
+                        resolve_ms: t_resolve.elapsed().as_millis() as u64,
                     });
                 }
             }
 
             if let Some(level1) = self.resolve_level1_anonymous(video_id).await {
+                let resolve_ms = t_resolve.elapsed().as_millis() as u64;
                 self.url_cache.write().await.insert(
                     video_id.to_string(),
-                    CachedBridgeStream {
-                        url: level1.url.clone(),
-                        mime_type: level1.mime_type.clone(),
-                        content_length: level1.content_length,
-                        bitrate: level1.bitrate,
-                        expires_at: level1.expires_at,
-                        user_agent: level1.user_agent.clone(),
-                        quality_badge: level1.quality_badge.clone(),
-                    },
+                    level1.clone(),
                 );
                 return Ok(ResolvedBridgeStream::RemoteUrl {
                     url: level1.url,
@@ -704,19 +763,28 @@ impl AnonymousAudioBridge {
                     bitrate: level1.bitrate,
                     expires_at: level1.expires_at,
                     user_agent: level1.user_agent,
+                    extra_headers: level1.extra_headers,
                     quality_badge: level1.quality_badge,
                     video_id: video_id.to_string(),
+                    source_label: level1.source_label,
+                    match_ms,
+                    resolve_ms,
                 });
             }
         } else {
             self.url_cache.write().await.remove(video_id);
         }
 
-        self.resolve_level2_ytdlp(video_id, cache_key).await
+        self.resolve_level2_ytdlp(video_id, cache_key, allow_pipe, match_ms, t_resolve)
+            .await
     }
 
-    /// Level 1: Fast isolated anonymous InnerTube resolution using fresh visitorData & QuickJS cipher.
+    /// Level 1: Fast isolated anonymous InnerTube resolution with 20-min circuit breaker and 2.5s strict probe.
     async fn resolve_level1_anonymous(&self, video_id: &str) -> Option<CachedBridgeStream> {
+        if self.is_level1_circuit_open() {
+            return None;
+        }
+
         let visitor_data = self.get_visitor_data().await;
         let sts = self.cipher.get_signature_timestamp(&self.http).await.ok();
 
@@ -763,6 +831,7 @@ impl AnonymousAudioBridge {
             ),
         ];
 
+        let mut mobile_login_required_hits = 0usize;
         for (client_name, client_ver, header_id, ua, endpoint, client_sts) in clients {
             let mut client_obj = json!({
                 "clientName": client_name,
@@ -816,7 +885,7 @@ impl AnonymousAudioBridge {
                 req = req.header("X-Goog-Visitor-Id", vd);
             }
 
-            let Ok(resp) = req.send().await else {
+            let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req.send()).await else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -831,6 +900,9 @@ impl AnonymousAudioBridge {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if status != "OK" {
+                if status == "LOGIN_REQUIRED" && *client_name != "WEB_REMIX" {
+                    mobile_login_required_hits += 1;
+                }
                 log_internal(
                     "bridge",
                     &format!("Level 1 {client_name} playability={status} for {video_id}"),
@@ -904,11 +976,22 @@ impl AnonymousAudioBridge {
                 continue;
             };
 
-            if !self.validate_audio_url(&final_url, ua).await {
+            let mut probe_headers = HashMap::new();
+            probe_headers.insert("User-Agent".to_string(), (*ua).to_string());
+            if *client_name == "WEB_REMIX" {
+                probe_headers.insert("Origin".to_string(), "https://music.youtube.com".to_string());
+                probe_headers.insert("Referer".to_string(), "https://music.youtube.com/".to_string());
+            }
+
+            if !self.validate_audio_url_with_headers(&final_url, &probe_headers).await {
                 log_internal(
                     "bridge",
-                    &format!("Level 1 validation failed ({client_name}) for {video_id}"),
+                    &format!("Level 1 strict 2.5s probe failed ({client_name}) for {video_id}"),
                 );
+                if *client_name == "WEB_REMIX" {
+                    self.trip_level1_circuit_breaker();
+                    return None;
+                }
                 continue;
             }
 
@@ -945,83 +1028,109 @@ impl AnonymousAudioBridge {
                 bitrate,
                 expires_at,
                 user_agent: (*ua).to_string(),
+                extra_headers: probe_headers,
                 quality_badge,
+                source_label: "bridge_l1".to_string(),
             });
         }
 
+        if mobile_login_required_hits >= 2 {
+            self.trip_level1_circuit_breaker();
+        }
         None
     }
 
-    /// Validates that a direct CDN URL actually delivers real `audio/*` bytes (`200`/`206` & non-empty).
+    /// Validates that a direct CDN URL responds within 2.5s with `200`/`206`, `audio/*`, and >= 512 bytes.
     pub async fn validate_audio_url(&self, url: &str, user_agent: &str) -> bool {
-        let mut resp = match self
-            .http
-            .get(url)
-            .header(header::USER_AGENT, user_agent)
-            .header(header::RANGE, "bytes=0-1023")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => match self
-                .http1
-                .get(url)
-                .header(header::USER_AGENT, user_agent)
-                .header(header::RANGE, "bytes=0-1023")
-                .send()
-                .await
-            {
+        let mut h = HashMap::new();
+        h.insert("User-Agent".to_string(), user_agent.to_string());
+        self.validate_audio_url_with_headers(url, &h).await
+    }
+
+    pub async fn validate_audio_url_with_headers(
+        &self,
+        url: &str,
+        extra_headers: &HashMap<String, String>,
+    ) -> bool {
+        let fut = async {
+            let build = |client: &Client| {
+                let mut req = client.get(url).header(header::RANGE, "bytes=0-1023");
+                for (k, v) in extra_headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req
+            };
+
+            let mut resp = match build(&self.http).send().await {
                 Ok(r) => r,
-                Err(_) => return false,
-            },
+                Err(_) => match build(&self.http1).send().await {
+                    Ok(r) => r,
+                    Err(_) => return false,
+                },
+            };
+
+            let status = resp.status();
+            if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+                return false;
+            }
+
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") {
+                return false;
+            }
+            if !ct.is_empty() && !ct.starts_with("audio/") && !ct.starts_with("application/octet-stream") {
+                return false;
+            }
+
+            let mut read_total: usize = 0;
+            let mut prefix: Vec<u8> = Vec::with_capacity(64);
+            while read_total < MIN_PROBE_BYTES {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) if !chunk.is_empty() => {
+                        if prefix.len() < 32 {
+                            let take = (32 - prefix.len()).min(chunk.len());
+                            prefix.extend_from_slice(&chunk[..take]);
+                            let head_str = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+                            if head_str.contains("<!doctype") || head_str.contains("<html") {
+                                return false;
+                            }
+                        }
+                        read_total += chunk.len();
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => return false,
+                }
+            }
+
+            read_total >= MIN_PROBE_BYTES
         };
 
-        let status = resp.status();
-        if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
-            return false;
-        }
-
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") {
-            return false;
-        }
-        if !ct.is_empty() && !ct.starts_with("audio/") && !ct.starts_with("application/octet-stream") {
-            return false;
-        }
-
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if chunk.is_empty() {
-                    return false;
-                }
-                let head = &chunk[..chunk.len().min(32)];
-                let head_str = String::from_utf8_lossy(head).to_ascii_lowercase();
-                if head_str.contains("<!doctype") || head_str.contains("<html") {
-                    return false;
-                }
-                true
-            }
-            _ => false,
-        }
+        tokio::time::timeout(PROBE_TIMEOUT, fut)
+            .await
+            .unwrap_or(false)
     }
 
     /// Level 2: Anti-block fallback using `yt-dlp.exe`.
-    /// Tries fast URL extraction + verification first; if upstream still rejects `reqwest`, downloads cleanly into `AudioCache`.
+    /// Level 2A extracts URL + `http_headers` (-j); if CDN rejects `reqwest`, streams progressively via stdout pipe (2C) or disk cache (2B).
     async fn resolve_level2_ytdlp(
         &self,
         video_id: &str,
         cache_key: &str,
+        allow_pipe: bool,
+        match_ms: u64,
+        t_resolve: Instant,
     ) -> Result<ResolvedBridgeStream, String> {
         let bin = ensure_ytdlp_binary(&self.http).await?;
         let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
 
-        // Attempt 2A: dump single-JSON format info for direct streaming when CDN accepts HTTP Range
+        // Attempt 2A: dump JSON format info & exact http_headers for direct reqwest Range streaming (~2s)
         let mut info_cmd = Command::new(&bin);
         configure_hidden(&mut info_cmd);
         info_cmd
@@ -1036,16 +1145,18 @@ impl AnonymousAudioBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(20), info_cmd.output()).await {
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), info_cmd.output()).await {
             if out.status.success() {
                 if let Ok(info) = serde_json::from_slice::<Value>(&out.stdout) {
                     if let Some(direct_url) = info.get("url").and_then(Value::as_str) {
-                        let ua = info
-                            .pointer("/http_headers/User-Agent")
-                            .and_then(Value::as_str)
-                            .unwrap_or(WEB_REMIX_USER_AGENT)
-                            .to_string();
-                        if self.validate_audio_url(direct_url, &ua).await {
+                        let extra_headers = extract_ytdlp_http_headers(&info);
+                        let ua = extra_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| WEB_REMIX_USER_AGENT.to_string());
+
+                        if self.validate_audio_url_with_headers(direct_url, &extra_headers).await {
                             let ext = info.get("ext").and_then(Value::as_str).unwrap_or("webm");
                             let mime_type = mime_for_ext(ext).to_string();
                             let abr = info.get("abr").and_then(Value::as_f64).unwrap_or(160.0);
@@ -1056,6 +1167,7 @@ impl AnonymousAudioBridge {
                             let codec_label = if mime_type.contains("mp4") { "AAC" } else { "OPUS" };
                             let kbps = (bitrate / 1000).max(96);
                             let badge = format!("{kbps}K {codec_label}");
+                            let resolve_ms = t_resolve.elapsed().as_millis() as u64;
 
                             self.url_cache.write().await.insert(
                                 video_id.to_string(),
@@ -1066,13 +1178,15 @@ impl AnonymousAudioBridge {
                                     bitrate,
                                     expires_at,
                                     user_agent: ua.clone(),
+                                    extra_headers: extra_headers.clone(),
                                     quality_badge: badge.clone(),
+                                    source_label: "bridge_ytdlp".to_string(),
                                 },
                             );
 
                             log_internal(
                                 "bridge",
-                                &format!("Level 2A resolved {video_id} via yt-dlp URL ({badge})"),
+                                &format!("Level 2A resolved {video_id} via yt-dlp URL ({badge}, {resolve_ms}ms)"),
                             );
 
                             return Ok(ResolvedBridgeStream::RemoteUrl {
@@ -1082,8 +1196,12 @@ impl AnonymousAudioBridge {
                                 bitrate,
                                 expires_at,
                                 user_agent: ua,
+                                extra_headers,
                                 quality_badge: badge,
                                 video_id: video_id.to_string(),
+                                source_label: "bridge_ytdlp".to_string(),
+                                match_ms,
+                                resolve_ms,
                             });
                         }
                     }
@@ -1091,7 +1209,17 @@ impl AnonymousAudioBridge {
             }
         }
 
-        // Attempt 2B: Materialize audio directly to AudioCache `.part` -> `.audio` so WebView2 gets local 206 Range bytes.
+        // Attempt 2C: If streaming from start, spawn yt-dlp stdout pipe + tee to AudioCache immediately upon first 64 KB
+        if allow_pipe {
+            if let Ok(piped) = self
+                .start_ytdlp_pipe_stream(&bin, &watch_url, video_id, cache_key, match_ms, t_resolve)
+                .await
+            {
+                return Ok(piped);
+            }
+        }
+
+        // Attempt 2B: Materialize audio directly to AudioCache `.part` -> `.audio`
         let part_path = self.cache.part_path(cache_key);
         if part_path.exists() {
             let _ = fs::remove_file(&part_path);
@@ -1155,10 +1283,11 @@ impl AnonymousAudioBridge {
 
         self.cache.commit_part(cache_key, &actual_part, &mime_type).await?;
         let audio_path = self.cache.audio_path(cache_key);
+        let resolve_ms = t_resolve.elapsed().as_millis() as u64;
 
         log_internal(
             "bridge",
-            &format!("Level 2B cached {video_id} under {cache_key} ({badge})"),
+            &format!("Level 2B cached {video_id} under {cache_key} ({badge}, {resolve_ms}ms)"),
         );
 
         Ok(ResolvedBridgeStream::LocalFile {
@@ -1166,7 +1295,170 @@ impl AnonymousAudioBridge {
             mime_type,
             quality_badge: badge,
             video_id: video_id.to_string(),
+            source_label: "bridge_ytdlp".to_string(),
+            match_ms,
+            resolve_ms,
         })
+    }
+
+    async fn start_ytdlp_pipe_stream(
+        &self,
+        bin: &PathBuf,
+        watch_url: &str,
+        video_id: &str,
+        cache_key: &str,
+        match_ms: u64,
+        t_resolve: Instant,
+    ) -> Result<ResolvedBridgeStream, String> {
+        let mut cmd = Command::new(bin);
+        configure_hidden(&mut cmd);
+        cmd.args([
+            "-f",
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+            "--no-playlist",
+            "--no-part",
+            "--no-warnings",
+            "-o",
+            "-",
+            watch_url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed spawning yt-dlp pipe: {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Missing yt-dlp pipe stdout".to_string())?;
+
+        // Buffer initial 64 KB (or EOF) before responding to WebView2 so container headers are intact
+        let mut initial_buf = Vec::with_capacity(PIPE_FIRST_CHUNK_MIN_BYTES);
+        let mut tmp = vec![0u8; 16 * 1024];
+        while initial_buf.len() < PIPE_FIRST_CHUNK_MIN_BYTES {
+            match tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => initial_buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    return Err(format!("yt-dlp pipe initial read error: {e}"));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    return Err("yt-dlp pipe first-chunk timeout".to_string());
+                }
+            }
+        }
+
+        if initial_buf.is_empty() {
+            let _ = child.kill().await;
+            return Err("yt-dlp pipe produced 0 bytes".to_string());
+        }
+
+        let mime_type = sniff_audio_mime(&initial_buf).to_string();
+        let quality_badge = if mime_type.contains("mp4") {
+            "128K AAC".to_string()
+        } else {
+            "160K OPUS".to_string()
+        };
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+        let cache_clone = self.cache.clone();
+        let key_clone = cache_key.to_string();
+        let mime_clone = mime_type.clone();
+        let first_chunk = Bytes::from(initial_buf);
+        let resolve_ms = t_resolve.elapsed().as_millis() as u64;
+
+        tokio::spawn(async move {
+            let part_p = cache_clone.part_path(&key_clone);
+            let mut part_file = tokio::fs::File::create(&part_p).await.ok();
+            let mut completed_ok = false;
+
+            if let Some(ref mut f) = part_file {
+                if f.write_all(&first_chunk).await.is_err() {
+                    part_file = None;
+                }
+            }
+            if tx.send(Ok(first_chunk)).await.is_err() {
+                let _ = child.kill().await;
+                let _ = tokio::fs::remove_file(&part_p).await;
+                return;
+            }
+
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) => {
+                        completed_ok = child.wait().await.is_ok_and(|st| st.success());
+                        break;
+                    }
+                    Ok(n) => {
+                        let chunk = Bytes::copy_from_slice(&buf[..n]);
+                        if let Some(ref mut f) = part_file {
+                            if f.write_all(&chunk).await.is_err() {
+                                part_file = None;
+                            }
+                        }
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            let _ = child.kill().await;
+                            part_file = None;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if let Some(mut f) = part_file {
+                if completed_ok && f.flush().await.is_ok() {
+                    drop(f);
+                    let _ = cache_clone.commit_part(&key_clone, &part_p, &mime_clone).await;
+                    return;
+                }
+            }
+            let _ = tokio::fs::remove_file(&part_p).await;
+        });
+
+        Ok(ResolvedBridgeStream::LivePipe {
+            rx,
+            mime_type,
+            quality_badge,
+            video_id: video_id.to_string(),
+            source_label: "bridge_ytdlp".to_string(),
+            match_ms,
+            resolve_ms,
+        })
+    }
+}
+
+pub fn extract_ytdlp_http_headers(info: &Value) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    if let Some(obj) = info.get("http_headers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(val_str) = v.as_str() {
+                let trimmed = val_str.trim();
+                if !k.trim().is_empty() && !trimmed.is_empty() {
+                    headers.insert(k.trim().to_string(), trimmed.to_string());
+                }
+            }
+        }
+    }
+    if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+        headers.insert("User-Agent".to_string(), WEB_REMIX_USER_AGENT.to_string());
+    }
+    headers
+}
+
+fn sniff_audio_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        "audio/webm"
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        "audio/mp4"
+    } else {
+        "audio/webm"
     }
 }
 
@@ -1533,5 +1825,43 @@ mod tests {
         assert_eq!(k_sp, "spotify_12345");
         assert_eq!(k_ap, "apple_12345");
         assert!(bridge.match_cache.try_read().is_ok());
+    }
+
+    #[tokio::test]
+    async fn level1_circuit_breaker_skips_level1_immediately_when_open() {
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let cache = AudioCache::new(cfg);
+        let bridge = AnonymousAudioBridge::new(cache);
+
+        assert!(!bridge.is_level1_circuit_open());
+        bridge.trip_level1_circuit_breaker();
+        assert!(bridge.is_level1_circuit_open());
+
+        let t0 = Instant::now();
+        let res = bridge.resolve_level1_anonymous("dQw4w9WgXcQ").await;
+        assert!(res.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(50), "circuit breaker must return in 0ms");
+
+        bridge.reset_level1_circuit_breaker();
+        assert!(!bridge.is_level1_circuit_open());
+    }
+
+    #[test]
+    fn extracts_ytdlp_http_headers_for_cdn_forwarding() {
+        let sample = json!({
+            "id": "abc123",
+            "http_headers": {
+                "User-Agent": "Custom-Ytdlp-UA/1.0",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept": "*/*"
+            }
+        });
+        let headers = extract_ytdlp_http_headers(&sample);
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("Custom-Ytdlp-UA/1.0"));
+        assert_eq!(headers.get("Accept-Language").map(String::as_str), Some("en-US,en;q=0.9"));
+        assert_eq!(headers.get("Accept").map(String::as_str), Some("*/*"));
+
+        let fallback = extract_ytdlp_http_headers(&json!({}));
+        assert!(fallback.contains_key("User-Agent"));
     }
 }

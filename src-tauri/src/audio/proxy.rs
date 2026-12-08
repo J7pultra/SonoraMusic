@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::io::SeekFrom;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -180,13 +180,14 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
     }
 
     let is_ytm_auth = state.innertube.auth().read().await.is_authenticated();
-    let (url, mime_type, content_length, user_agent, is_web) = if is_ytm_auth {
+    let (url, mime_type, content_length, user_agent, extra_headers, is_web) = if is_ytm_auth {
         if let Ok(resolved) = state.resolver.resolve(&video_id).await {
             (
                 resolved.url,
                 resolved.mime_type,
                 resolved.content_length,
                 resolved.user_agent,
+                HashMap::new(),
                 resolved.client_kind == PlayerClientKind::WebRemix,
             )
         } else if let Ok(ResolvedBridgeStream::RemoteUrl {
@@ -194,10 +195,11 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
             mime_type,
             content_length,
             user_agent,
+            extra_headers,
             ..
-        }) = state.bridge.resolve_video_audio(&video_id, Some(&ytm_key), false).await
+        }) = state.bridge.resolve_video_audio(&video_id, Some(&ytm_key), false, false).await
         {
-            (url, mime_type, content_length, user_agent, false)
+            (url, mime_type, content_length, user_agent, extra_headers, false)
         } else {
             return;
         }
@@ -206,10 +208,11 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
         mime_type,
         content_length,
         user_agent,
+        extra_headers,
         ..
-    }) = state.bridge.resolve_video_audio(&video_id, Some(&ytm_key), false).await
+    }) = state.bridge.resolve_video_audio(&video_id, Some(&ytm_key), false, false).await
     {
-        (url, mime_type, content_length, user_agent, false)
+        (url, mime_type, content_length, user_agent, extra_headers, false)
     } else {
         return;
     };
@@ -220,11 +223,12 @@ pub async fn prefetch_next_track(state: AudioProxyState, video_id: String) {
     };
 
     let range_str = format!("bytes=0-{range_end}");
-    let resp = match send_url_with_alr(
+    let resp = match send_url_with_alr_headers(
         &state.http,
         &state.http1,
         &url,
         &user_agent,
+        &extra_headers,
         is_web,
         Some(&range_str),
     )
@@ -355,6 +359,38 @@ async fn try_serve_cache_hit(
     None
 }
 
+fn provider_slug(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::YouTubeMusic => "youtube",
+        ProviderKind::Spotify => "spotify",
+        ProviderKind::AppleMusic => "apple",
+        ProviderKind::SoundCloud => "soundcloud",
+    }
+}
+
+fn log_stream_timing(
+    provider: &str,
+    id: &str,
+    source: &str,
+    match_ms: u64,
+    resolve_ms: u64,
+    first_byte_ms: u64,
+) {
+    log_internal(
+        "stream",
+        &format!(
+            "[stream] provider={provider} id={id} source={source} match_ms={match_ms} resolve_ms={resolve_ms} first_byte_ms={first_byte_ms}"
+        ),
+    );
+}
+
+fn is_pipeable_range(range_hdr: Option<&str>) -> bool {
+    match range_hdr {
+        None => true,
+        Some(h) => h.trim().starts_with("bytes=0-"),
+    }
+}
+
 /// Serves a resolved `BridgeTrackQuery` exclusively via `AnonymousAudioBridge` (completely isolated from user cookies).
 async fn serve_via_bridge(
     state: &AudioProxyState,
@@ -362,14 +398,29 @@ async fn serve_via_bridge(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let t_total = Instant::now();
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
     let cache_key = query.cache_key();
+    let is_head = method == Method::HEAD;
+    let allow_pipe = !is_head && is_pipeable_range(range_hdr.as_deref());
 
-    match state.bridge.resolve_audio_for_query(query).await {
-        Ok(stream) => serve_bridge_stream(state, &cache_key, stream, range_hdr.as_deref(), method == Method::HEAD).await,
+    match state.bridge.resolve_audio_for_query(query, allow_pipe).await {
+        Ok(stream) => {
+            serve_bridge_stream(
+                state,
+                provider_slug(query.provider),
+                &query.track_id,
+                &cache_key,
+                stream,
+                range_hdr.as_deref(),
+                is_head,
+                t_total,
+            )
+            .await
+        }
         Err(e) => {
             log_internal("proxy", &format!("AnonymousAudioBridge failed for {}: {e}", cache_key));
             empty_error(StatusCode::BAD_GATEWAY)
@@ -377,33 +428,81 @@ async fn serve_via_bridge(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_bridge_stream(
     state: &AudioProxyState,
+    provider_label: &str,
+    track_id: &str,
     cache_key: &str,
     stream: ResolvedBridgeStream,
     range_hdr: Option<&str>,
     is_head: bool,
+    t_total: Instant,
 ) -> Response {
     match stream {
         ResolvedBridgeStream::LocalFile {
             path,
             mime_type,
             quality_badge,
+            source_label,
+            match_ms,
+            resolve_ms,
             ..
         } => {
             let Ok(meta) = tokio::fs::metadata(&path).await else {
                 return empty_error(StatusCode::NOT_FOUND);
             };
             state.record_quality(cache_key, &quality_badge).await;
-            serve_file_with_range(&path, &mime_type, meta.len(), &quality_badge, range_hdr, is_head).await
+            let resp = serve_file_with_range(&path, &mime_type, meta.len(), &quality_badge, range_hdr, is_head).await;
+            log_stream_timing(
+                provider_label,
+                track_id,
+                &source_label,
+                match_ms,
+                resolve_ms,
+                t_total.elapsed().as_millis() as u64,
+            );
+            resp
+        }
+        ResolvedBridgeStream::LivePipe {
+            rx,
+            mime_type,
+            quality_badge,
+            source_label,
+            match_ms,
+            resolve_ms,
+            ..
+        } => {
+            state.record_quality(cache_key, &quality_badge).await;
+            log_stream_timing(
+                provider_label,
+                track_id,
+                &source_label,
+                match_ms,
+                resolve_ms,
+                t_total.elapsed().as_millis() as u64,
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime_type)
+                .header(header::ACCEPT_RANGES, "none")
+                .header(HEADER_QUALITY, quality_badge)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS)
+                .body(Body::from_stream(tokio_stream_from_mpsc(rx)))
+                .unwrap_or_else(|_| empty_error(StatusCode::INTERNAL_SERVER_ERROR))
         }
         ResolvedBridgeStream::RemoteUrl {
             url,
             mime_type,
             content_length,
             user_agent,
+            extra_headers,
             quality_badge,
             video_id,
+            source_label,
+            match_ms,
+            resolve_ms,
             ..
         } => {
             state.record_quality(cache_key, &quality_badge).await;
@@ -414,6 +513,7 @@ async fn serve_bridge_stream(
                 &mime_type,
                 content_length,
                 &user_agent,
+                &extra_headers,
                 false,
                 &quality_badge,
                 range_hdr,
@@ -422,41 +522,73 @@ async fn serve_bridge_stream(
             .await;
 
             match resp {
-                Ok(r) => r,
+                Ok(r) => {
+                    log_stream_timing(
+                        provider_label,
+                        track_id,
+                        &source_label,
+                        match_ms,
+                        resolve_ms,
+                        t_total.elapsed().as_millis() as u64,
+                    );
+                    r
+                }
                 Err(_) => {
                     // Upstream returned 403/410/0-bytes/HTML: force Level 2 yt-dlp fallback before giving up
                     state.bridge.invalidate_video(&video_id).await;
-                    match state.bridge.resolve_video_audio(&video_id, Some(cache_key), true).await {
-                        Ok(ResolvedBridgeStream::LocalFile { path, mime_type: lm, quality_badge: qb, .. }) => {
+                    let allow_pipe = !is_head && is_pipeable_range(range_hdr);
+                    match state.bridge.resolve_video_audio(&video_id, Some(cache_key), true, allow_pipe).await {
+                        Ok(ResolvedBridgeStream::LocalFile { path, mime_type: lm, quality_badge: qb, source_label: sl, match_ms: mm, resolve_ms: rm, .. }) => {
                             if let Ok(m) = tokio::fs::metadata(&path).await {
                                 state.record_quality(cache_key, &qb).await;
+                                log_stream_timing(provider_label, track_id, &sl, mm, rm, t_total.elapsed().as_millis() as u64);
                                 return serve_file_with_range(&path, &lm, m.len(), &qb, range_hdr, is_head).await;
                             }
                             empty_error(StatusCode::BAD_GATEWAY)
+                        }
+                        Ok(ResolvedBridgeStream::LivePipe { rx, mime_type: lm, quality_badge: qb, source_label: sl, match_ms: mm, resolve_ms: rm, .. }) => {
+                            state.record_quality(cache_key, &qb).await;
+                            log_stream_timing(provider_label, track_id, &sl, mm, rm, t_total.elapsed().as_millis() as u64);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, lm)
+                                .header(header::ACCEPT_RANGES, "none")
+                                .header(HEADER_QUALITY, qb)
+                                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS)
+                                .body(Body::from_stream(tokio_stream_from_mpsc(rx)))
+                                .unwrap_or_else(|_| empty_error(StatusCode::INTERNAL_SERVER_ERROR))
                         }
                         Ok(ResolvedBridgeStream::RemoteUrl {
                             url: u2,
                             mime_type: m2,
                             content_length: cl2,
                             user_agent: ua2,
+                            extra_headers: eh2,
                             quality_badge: qb2,
+                            source_label: sl,
+                            match_ms: mm,
+                            resolve_ms: rm,
                             ..
                         }) => {
                             state.record_quality(cache_key, &qb2).await;
-                            serve_remote_url_resilient(
+                            let out = serve_remote_url_resilient(
                                 state,
                                 cache_key,
                                 &u2,
                                 &m2,
                                 cl2,
                                 &ua2,
+                                &eh2,
                                 false,
                                 &qb2,
                                 range_hdr,
                                 is_head,
                             )
                             .await
-                            .unwrap_or_else(|_| empty_error(StatusCode::BAD_GATEWAY))
+                            .unwrap_or_else(|_| empty_error(StatusCode::BAD_GATEWAY));
+                            log_stream_timing(provider_label, track_id, &sl, mm, rm, t_total.elapsed().as_millis() as u64);
+                            out
                         }
                         Err(e) => {
                             log_internal("proxy", &format!("Bridge Level 2 fallback failed for {cache_key}: {e}"));
@@ -477,6 +609,7 @@ async fn serve_remote_url_resilient(
     default_mime: &str,
     known_total: Option<u64>,
     user_agent: &str,
+    extra_headers: &HashMap<String, String>,
     is_web: bool,
     quality_badge: &str,
     range_hdr: Option<&str>,
@@ -484,7 +617,7 @@ async fn serve_remote_url_resilient(
 ) -> Result<Response, StatusCode> {
     let total_size = match known_total {
         Some(t) if t > 0 => Some(t),
-        _ => probe_url_total_size(&state.http, &state.http1, url, user_agent, is_web).await,
+        _ => probe_url_total_size_with_headers(&state.http, &state.http1, url, user_agent, extra_headers, is_web).await,
     };
 
     let parsed_range = match (range_hdr, total_size) {
@@ -536,11 +669,12 @@ async fn serve_remote_url_resilient(
         None => range_hdr.map(String::from),
     };
 
-    let (resp, _) = send_url_with_alr(
+    let (resp, _) = send_url_with_alr_headers(
         &state.http,
         &state.http1,
         url,
         user_agent,
+        extra_headers,
         is_web,
         upstream_range.as_deref(),
     )
@@ -708,6 +842,7 @@ async fn handle_spotify_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let t_total = Instant::now();
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -718,20 +853,26 @@ async fn handle_spotify_stream(
     if let Some((offline_path, mime_type, size)) = state.offline.get_audio_for_stream(&track_id).await {
         let badge = quality_badge_from_mime(&mime_type, 160);
         state.record_quality(&cache_key, &badge).await;
-        return serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        let resp = serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        log_stream_timing("spotify", &track_id, "offline", 0, 0, t_total.elapsed().as_millis() as u64);
+        return resp;
     }
 
     // Priority #2: Disk AudioCache / RAM Prefetch keyed by spotify_{id}
     if let Some(hit) = try_serve_cache_hit(&state, &cache_key, "160K OPUS", range_hdr.as_deref(), method == Method::HEAD).await {
+        log_stream_timing("spotify", &track_id, "cache", 0, 0, t_total.elapsed().as_millis() as u64);
         return hit;
     }
 
     // Priority #3: Spotify Premium native 320 kbps Ogg Vorbis via librespot (skipped on Free accounts)
     if state.spotify.is_premium_active().await {
+        let t_ls = Instant::now();
         match state.spotify.resolve_premium_ogg_bytes(&track_id).await {
             Ok((bytes, badge)) => {
                 let norm_badge = badge.to_ascii_uppercase();
                 state.record_quality(&cache_key, &norm_badge).await;
+                let ls_ms = t_ls.elapsed().as_millis() as u64;
+                log_stream_timing("spotify", &track_id, "librespot", 0, ls_ms, t_total.elapsed().as_millis() as u64);
                 return serve_bytes_with_range(
                     &bytes,
                     "audio/ogg",
@@ -766,6 +907,7 @@ async fn handle_apple_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let t_total = Instant::now();
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -778,11 +920,14 @@ async fn handle_apple_stream(
     {
         let badge = quality_badge_from_mime(&mime_type, 160);
         state.record_quality(&cache_key, &badge).await;
-        return serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        let resp = serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        log_stream_timing("apple", &track_id, "offline", 0, 0, t_total.elapsed().as_millis() as u64);
+        return resp;
     }
 
     // Priority #2: Disk AudioCache keyed by apple_{id}
     if let Some(hit) = try_serve_cache_hit(&state, &cache_key, "160K OPUS", range_hdr.as_deref(), method == Method::HEAD).await {
+        log_stream_timing("apple", &track_id, "cache", 0, 0, t_total.elapsed().as_millis() as u64);
         return hit;
     }
 
@@ -805,6 +950,7 @@ async fn handle_soundcloud_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let t_total = Instant::now();
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -817,11 +963,14 @@ async fn handle_soundcloud_stream(
     {
         let badge = quality_badge_from_mime(&mime_type, 128);
         state.record_quality(&cache_key, &badge).await;
-        return serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        let resp = serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), method == Method::HEAD).await;
+        log_stream_timing("soundcloud", &track_id, "offline", 0, 0, t_total.elapsed().as_millis() as u64);
+        return resp;
     }
 
     // Priority #2: Disk AudioCache keyed by soundcloud_{id}
     if let Some(hit) = try_serve_cache_hit(&state, &cache_key, "128K MP3", range_hdr.as_deref(), method == Method::HEAD).await {
+        log_stream_timing("soundcloud", &track_id, "cache", 0, 0, t_total.elapsed().as_millis() as u64);
         return hit;
     }
 
@@ -832,6 +981,7 @@ async fn handle_soundcloud_stream(
             quality_badge,
             content_type,
         }) => {
+            let empty_hdrs = HashMap::new();
             if let Ok(resp) = serve_remote_url_resilient(
                 &state,
                 &cache_key,
@@ -839,6 +989,7 @@ async fn handle_soundcloud_stream(
                 &content_type,
                 None,
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                &empty_hdrs,
                 false,
                 &quality_badge,
                 range_hdr.as_deref(),
@@ -847,6 +998,7 @@ async fn handle_soundcloud_stream(
             .await
             {
                 state.record_quality(&cache_key, &quality_badge).await;
+                log_stream_timing("soundcloud", &track_id, "native", 0, t_total.elapsed().as_millis() as u64, t_total.elapsed().as_millis() as u64);
                 return resp;
             }
             log_internal("proxy", &format!("SoundCloud progressive upstream invalid for {track_id}; falling back to bridge"));
@@ -986,6 +1138,7 @@ async fn serve_ytm_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let t_total = Instant::now();
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -997,14 +1150,17 @@ async fn serve_ytm_stream(
     if let Some((offline_path, mime_type, size)) = state.offline.get_audio_for_stream(&video_id).await {
         let badge = quality_badge_from_mime(&mime_type, 256);
         state.record_quality(&ytm_key, &badge).await;
+        log_stream_timing("youtube", &video_id, "offline", 0, 0, t_total.elapsed().as_millis() as u64);
         return serve_file_with_range(&offline_path, &mime_type, size, &badge, range_hdr.as_deref(), is_head).await;
     }
 
     // Priority #2: Disk AudioCache / RAM Prefetch (check both `ytm_{id}` and legacy `{id}`)
     if let Some(hit) = try_serve_cache_hit(state, &ytm_key, "160K OPUS", range_hdr.as_deref(), is_head).await {
+        log_stream_timing("youtube", &video_id, "cache", 0, 0, t_total.elapsed().as_millis() as u64);
         return hit;
     }
     if let Some(hit) = try_serve_cache_hit(state, &video_id, "160K OPUS", range_hdr.as_deref(), is_head).await {
+        log_stream_timing("youtube", &video_id, "cache", 0, 0, t_total.elapsed().as_millis() as u64);
         return hit;
     }
 
@@ -1128,12 +1284,25 @@ async fn serve_ytm_stream(
     }
 
     // Priority #4: AnonymousAudioBridge resilient fallback (guest / Free / 403 / LOGIN_REQUIRED / PlayerCipher fail)
+    let allow_pipe = !is_head && is_pipeable_range(range_hdr.as_deref());
     match state
         .bridge
-        .resolve_video_audio(&video_id, Some(&ytm_key), false)
+        .resolve_video_audio(&video_id, Some(&ytm_key), false, allow_pipe)
         .await
     {
-        Ok(stream) => serve_bridge_stream(state, &ytm_key, stream, range_hdr.as_deref(), is_head).await,
+        Ok(stream) => {
+            serve_bridge_stream(
+                state,
+                "youtube",
+                &video_id,
+                &ytm_key,
+                stream,
+                range_hdr.as_deref(),
+                is_head,
+                t_total,
+            )
+            .await
+        }
         Err(e) => {
             log_internal("proxy", &format!("YTM AnonymousAudioBridge fallback failed for {video_id}: {e}"));
             empty_error(StatusCode::BAD_GATEWAY)
@@ -1153,15 +1322,16 @@ fn upstream_cr_exists(headers: &reqwest::header::HeaderMap) -> bool {
     headers.contains_key(reqwest::header::CONTENT_RANGE)
 }
 
-async fn probe_url_total_size(
+async fn probe_url_total_size_with_headers(
     http: &Client,
     http1: &Client,
     url: &str,
     user_agent: &str,
+    extra_headers: &HashMap<String, String>,
     is_web: bool,
 ) -> Option<u64> {
     if let Ok((resp, _)) =
-        send_url_with_alr(http, http1, url, user_agent, is_web, Some("bytes=0-0")).await
+        send_url_with_alr_headers(http, http1, url, user_agent, extra_headers, is_web, Some("bytes=0-0")).await
     {
         if let Some(cr) = resp
             .headers()
@@ -1296,14 +1466,16 @@ pub(crate) async fn send_stream_candidates_with_alr(
     range_hdr: Option<&str>,
 ) -> Result<(reqwest::Response, String), String> {
     let is_web = stream.client_kind == PlayerClientKind::WebRemix;
-    send_url_with_alr(http, http1, &stream.url, &stream.user_agent, is_web, range_hdr).await
+    let empty = HashMap::new();
+    send_url_with_alr_headers(http, http1, &stream.url, &stream.user_agent, &empty, is_web, range_hdr).await
 }
 
-pub(crate) async fn send_url_with_alr(
+pub(crate) async fn send_url_with_alr_headers(
     http: &Client,
     http1: &Client,
     url: &str,
     user_agent: &str,
+    extra_headers: &HashMap<String, String>,
     is_web: bool,
     range_hdr: Option<&str>,
 ) -> Result<(reqwest::Response, String), String> {
@@ -1312,7 +1484,7 @@ pub(crate) async fn send_url_with_alr(
 
     for candidate_url in candidates {
         for (label, client) in [("h2", http), ("http1", http1)] {
-            match send_with_alr_single(client, &candidate_url, user_agent, is_web, range_hdr).await
+            match send_with_alr_single(client, &candidate_url, user_agent, extra_headers, is_web, range_hdr).await
             {
                 Ok((resp, effective_url)) => {
                     let st = resp.status();
@@ -1338,15 +1510,20 @@ async fn send_with_alr_single(
     client: &Client,
     initial_url: &str,
     user_agent: &str,
+    extra_headers: &HashMap<String, String>,
     include_web_origin: bool,
     range_hdr: Option<&str>,
 ) -> Result<(reqwest::Response, String), String> {
     let mut current_url = initial_url.to_string();
 
     for _hop in 0..4 {
-        let mut req = client
-            .get(&current_url)
-            .header(header::USER_AGENT, user_agent);
+        let mut req = client.get(&current_url);
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if !extra_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+            req = req.header(header::USER_AGENT, user_agent);
+        }
         if include_web_origin {
             req = req
                 .header(header::ORIGIN, "https://music.youtube.com")

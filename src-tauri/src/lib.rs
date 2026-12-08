@@ -246,6 +246,15 @@ pub fn run() {
                     });
                 }
 
+                // Pre-warm yt-dlp binary quietly 500ms after boot (zero UI impact)
+                {
+                    let warm_http = proxy_state.bridge.http().clone();
+                    rt_handle.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let _ = crate::offline::ytdlp::ensure_ytdlp_binary(&warm_http).await;
+                    });
+                }
+
                 // Automatic background GitHub Releases update check on startup
                 {
                     let upd_app = app_handle.clone();
