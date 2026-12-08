@@ -411,6 +411,9 @@ pub async fn download_and_verify(app: &AppHandle, info: &UpdateInfo) -> Result<P
 
 #[cfg(target_os = "windows")]
 pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
     if !installer_path.exists() {
         return Err("Instalador no encontrado".to_string());
     }
@@ -420,21 +423,37 @@ pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if ext == "msi" {
-        std::process::Command::new("msiexec")
-            .arg("/i")
-            .arg(installer_path)
-            .arg("/passive")
-            .arg("/norestart")
-            .spawn()
-            .map_err(|e| format!("No se pudo iniciar msiexec: {e}"))?;
+    let quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let installer = quote(installer_path);
+    let current_exe = std::env::current_exe().ok();
+
+    let install_cmd = if ext == "msi" {
+        format!(
+            "Start-Process -Wait -FilePath 'msiexec' -ArgumentList '/i','\"{installer}\"','/qn','/norestart'"
+        )
     } else {
-        // NSIS silent install
-        std::process::Command::new(installer_path)
-            .arg("/S")
-            .spawn()
-            .map_err(|e| format!("No se pudo iniciar instalador: {e}"))?;
-    }
+        format!("Start-Process -Wait -FilePath '{installer}' -ArgumentList '/S'")
+    };
+    let relaunch_cmd = current_exe
+        .as_deref()
+        .map(|exe| format!("; Start-Process -FilePath '{}'", quote(exe)))
+        .unwrap_or_default();
+
+    // Detached helper: waits for Sonora to exit, installs silently, then reopens the app.
+    let script = format!("Start-Sleep -Seconds 2; {install_cmd}{relaunch_cmd}");
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("No se pudo iniciar el instalador: {e}"))?;
     Ok(())
 }
 

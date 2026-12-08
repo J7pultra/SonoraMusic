@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowDownToLine, Loader2, Sparkles, X } from "lucide-react";
+import { RefreshCw, Sparkles } from "lucide-react";
 import { api, events } from "../lib/tauri";
 import type { UpdateInfo, UpdateProgress } from "../types/music";
 
@@ -14,6 +14,34 @@ export function UpdateModal() {
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const startedRef = useRef(false);
+
+  const handleInstall = useCallback(async (info: UpdateInfo) => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    setInstalling(true);
+    setError(null);
+    setProgress({
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: info.assetSize,
+      percent: 0,
+    });
+    try {
+      await api.downloadAndInstallUpdate(info);
+    } catch (e) {
+      startedRef.current = false;
+      setInstalling(false);
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  // Mandatory update: start downloading as soon as a new version is detected.
+  useEffect(() => {
+    if (updateInfo) {
+      void handleInstall(updateInfo);
+    }
+  }, [updateInfo, handleInstall]);
 
   useEffect(() => {
     const unlistenAvail = events.onUpdateAvailable((info) => {
@@ -40,24 +68,6 @@ export function UpdateModal() {
     };
   }, []);
 
-  const handleInstall = async () => {
-    if (!updateInfo || installing) return;
-    setInstalling(true);
-    setError(null);
-    setProgress({
-      stage: "downloading",
-      downloadedBytes: 0,
-      totalBytes: updateInfo.assetSize,
-      percent: 0,
-    });
-    try {
-      await api.downloadAndInstallUpdate(updateInfo);
-    } catch (e) {
-      setInstalling(false);
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   return (
     <AnimatePresence>
       {updateInfo && (
@@ -80,7 +90,7 @@ export function UpdateModal() {
                 </div>
                 <div>
                   <h2 className="text-base font-bold text-white">
-                    Nueva actualización disponible
+                    Actualizando Sonora
                   </h2>
                   <p className="text-xs text-zinc-400">
                     v{updateInfo.currentVersion} → v{updateInfo.latestVersion}
@@ -90,15 +100,6 @@ export function UpdateModal() {
                   </p>
                 </div>
               </div>
-              {!installing && (
-                <button
-                  onClick={() => setUpdateInfo(null)}
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
-                  title="Cerrar"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
             </div>
 
             {updateInfo.releaseNotes && (
@@ -134,33 +135,23 @@ export function UpdateModal() {
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2.5 pt-1">
-              {!installing && (
+            {installing && (
+              <p className="text-[11px] text-zinc-400">
+                Sonora se reiniciará automáticamente al terminar.
+              </p>
+            )}
+
+            {error && (
+              <div className="flex items-center justify-end pt-1">
                 <button
-                  onClick={() => setUpdateInfo(null)}
-                  className="px-4 py-2 rounded-xl text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
+                  onClick={() => void handleInstall(updateInfo)}
+                  className="px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold flex items-center gap-2 transition-colors"
                 >
-                  Más tarde
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reintentar
                 </button>
-              )}
-              <button
-                onClick={() => void handleInstall()}
-                disabled={installing}
-                className="px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold flex items-center gap-2 transition-colors disabled:opacity-60"
-              >
-                {installing ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Actualizando...
-                  </>
-                ) : (
-                  <>
-                    <ArrowDownToLine className="w-3.5 h-3.5" />
-                    Actualizar ahora
-                  </>
-                )}
-              </button>
-            </div>
+              </div>
+            )}
           </motion.div>
         </motion.div>
       )}
