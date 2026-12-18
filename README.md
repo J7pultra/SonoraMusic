@@ -1,112 +1,128 @@
 <div align="center">
 
-# Sonora
+<img src="./docs/assets/hero-banner.svg" alt="Sonora — Cliente de música nativo para Windows" width="100%" />
+
+<br />
+
+[![Version](https://img.shields.io/badge/Versión-v0.1.4-E11D48?style=for-the-badge&logo=github&logoColor=white)](https://github.com/J7pultra/SonoraMusic/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/J7pultra/SonoraMusic/releases)
+[![Rust](https://img.shields.io/badge/Rust-Tauri_v2-000000?style=for-the-badge&logo=rust&logoColor=white)](https://tauri.app/)
+[![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=0A0A0A)](https://react.dev/)
+
+<br />
 
 **Cliente de música nativo para Windows que unifica YouTube Music, Spotify, Apple Music y SoundCloud en una sola interfaz rápida y moderna.**
 
-[![Version](https://img.shields.io/badge/versión-v0.1.4-f43f5e?style=flat-square)](https://github.com/J7pultra/SonoraMusic/releases/latest)
-[![Platform](https://img.shields.io/badge/plataforma-Windows%2010%2F11-0078D4?style=flat-square)](https://github.com/J7pultra/SonoraMusic/releases)
-[![Stack](https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React-18181b?style=flat-square)](#arquitectura)
-
-[Descargar última versión](https://github.com/J7pultra/SonoraMusic/releases/latest) · [Reportar un problema](https://github.com/J7pultra/SonoraMusic/issues)
+[⬇️ Descargar Última Versión](https://github.com/J7pultra/SonoraMusic/releases/latest) · [🐛 Reportar Problema](https://github.com/J7pultra/SonoraMusic/issues) · [🏗️ Arquitectura](#-arquitectura)
 
 </div>
 
----
+<img src="./docs/assets/section-divider.svg" alt="" width="100%" />
 
-## Qué incluye Sonora
+## ✨ Qué incluye Sonora
 
-- **Multi-plataforma en un solo lugar:** Cambia al instante entre **YouTube Music**, **Spotify**, **Apple Music** y **SoundCloud**, compatible tanto con cuentas **gratuitas (Free)** como **Premium / Go+**.
-- **Motor de recomendaciones local en vivo:** Aprende automáticamente de lo que completas, repites, buscas, guardas o saltas — con decaimiento temporal, rotación anti-fatiga y **Smart Cold-Start** que construye tus mixes desde tu biblioteca apenas inicias sesión.
-- **Mixes automáticos:** *Mix del Momento* (adaptado a la mañana, tarde o noche), *Descubrimiento Diario* y *Mix DJ Continuo*.
-- **Motor de audio dual-deck (AutoMix / Modo DJ):** Transiciones suaves, recorte de silencios, ecualizador de 10 bandas y normalización de volumen.
-- **Apariencia adaptable:** Modo Claro y Modo Oscuro personalizables tras iniciar sesión, más temas por plataforma y color ambiental dinámico extraído de la portada.
-- **Dynamic Island fluida y funciones nativas:** Isla flotante acelerada por GPU (sin tirones ni reflows al expandir), letras sincronizadas en tiempo real, descargas para modo offline, **Discord Rich Presence** y controles multimedia nativos de Windows (SMTC).
-- **Actualizaciones automáticas:** Busca nuevas versiones en GitHub Releases, verifica su integridad con `SHA256SUMS.txt` e instala y reinicia automáticamente la aplicación.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎧 Multi-Plataforma Real</h3>
+      <ul>
+        <li>Cambia al instante entre <b>YouTube Music</b>, <b>Spotify</b>, <b>Apple Music</b> y <b>SoundCloud</b>.</li>
+        <li>Compatible con cuentas <b>Free</b> y <b>Premium / Go+</b>.</li>
+        <li>Color ambiental dinámico extraído de la portada.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎛️ Motor de Audio Dual-Deck</h3>
+      <ul>
+        <li><b>AutoMix / Modo DJ</b> con transiciones suaves y recorte de silencios.</li>
+        <li>Ecualizador de 10 bandas y normalización de volumen.</li>
+        <li>Proxy HTTP local (<b>Axum</b>), caché y descifrado JS (<code>rquickjs</code>).</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧠 Recomendaciones Locales en Vivo</h3>
+      <ul>
+        <li>Aprende de repeticiones, búsquedas, favoritos y saltos con decaimiento temporal.</li>
+        <li><b>Smart Cold-Start</b> desde tu biblioteca al iniciar sesión.</li>
+        <li>Mix del Momento, Descubrimiento Diario y Mix DJ Continuo.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🏝️ Nativo en Windows</h3>
+      <ul>
+        <li><b>Dynamic Island</b> flotante acelerada por GPU y sin tirones.</li>
+        <li>Letras sincronizadas, modo offline, <b>Discord Rich Presence</b> y SMTC.</li>
+        <li>Auto-actualizador con verificación <code>SHA256SUMS.txt</code>.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
----
+<img src="./docs/assets/section-divider.svg" alt="" width="100%" />
 
-## Instalación (Windows)
+## 🎵 Compatibilidad por Plataforma
 
-1. Ve a la página de [**Releases**](https://github.com/J7pultra/SonoraMusic/releases/latest).
-2. Descarga **`Sonora_0.1.4_x64-setup.exe`** (recomendado) o el paquete `.msi`.
-3. Ejecuta el instalador y conecta tu cuenta de **YouTube Music**, **Spotify**, **Apple Music** o **SoundCloud**.
-
-> **Nota:** Sonora comprueba automáticamente si hay nuevas versiones en GitHub Releases y actualiza la aplicación con verificación SHA-256 y reinicio automático.
-
----
-
-## Compatibilidad por plataforma y plan
-
-| Plataforma | Cuentas Free | Cuentas Premium | Audio y funciones |
+| Plataforma | Cuentas Free | Cuentas Premium | Audio y Funciones |
 | :--- | :---: | :---: | :--- |
-| **YouTube Music** | Sí | Sí | Audio directo (hasta 256 kbps AAC/OPUS en Premium) + sincronización opcional de historial |
-| **Spotify** | Sí | Sí | Stream 320 kbps Ogg Vorbis en Premium (`librespot`) con fallback automático a 160 kbps OPUS |
-| **Apple Music** | Sí | Sí | Reproducción oficial vía MusicKit (256 kbps AAC) en Premium / catálogo y biblioteca |
-| **SoundCloud** | Sí | Sí | Stream Go+ (256 kbps AAC / 128 kbps MP3) con fallback automático a 160 kbps OPUS |
+| **YouTube Music** | ✅ | ✅ | Audio directo hasta 256 kbps AAC/OPUS + sincronización opcional |
+| **Spotify** | ✅ | ✅ | 320 kbps Ogg Vorbis (`librespot`) con fallback a 160 kbps OPUS |
+| **Apple Music** | ✅ | ✅ | Reproducción oficial vía MusicKit (256 kbps AAC) |
+| **SoundCloud** | ✅ | ✅ | Stream Go+ (256 kbps AAC / 128 kbps MP3) con fallback OPUS |
 
----
+<img src="./docs/assets/section-divider.svg" alt="" width="100%" />
 
-## Novedades recientes
+## ⬇️ Instalación (Windows)
 
-- **v0.1.4:** Corrección en carga de playlists de Spotify (`fetchPlaylist`), streaming más estable y coalescido en Spotify Premium (`librespot`) con fallback limpio y reintento de audio, y optimización GPU de la Dynamic Island para animaciones fluidas sin tirones.
-- **v0.1.3:** Actualización automática con verificación de hash e instalación con reinicio.
-- **v0.1.2:** Integración completa de SoundCloud, mejoras de inicio de sesión y barra de versión.
+1. Abre [**GitHub Releases**](https://github.com/J7pultra/SonoraMusic/releases/latest).
+2. Descarga **`Sonora_0.1.4_x64-setup.exe`** (recomendado) o el paquete `.msi`.
+3. Ejecuta el instalador y conecta tus cuentas favoritas.
 
----
+<details>
+<summary><b>📋 Novedades recientes</b></summary>
 
-## Arquitectura
+- **v0.1.4:** Fix en playlists de Spotify (`fetchPlaylist`), streaming más estable en `librespot` con fallback y reintento limpio, y Dynamic Island acelerada por GPU.
+- **v0.1.3:** Auto-actualizador con verificación SHA-256 y reinicio automático.
+- **v0.1.2:** Integración completa de SoundCloud, mejoras de login y barra de versión.
+
+</details>
+
+<img src="./docs/assets/section-divider.svg" alt="" width="100%" />
+
+## 🏗️ Arquitectura
 
 ```text
-sonora-ytm/
-├── src/                  # Frontend en React 19, TypeScript, Tailwind CSS y Zustand
-│   ├── components/       # Reproductor, Dynamic Island bridge, UpdateModal, AppearanceModal
-│   ├── store/            # Estado de biblioteca, reproductor, offline y tema
-│   └── views/            # Inicio personalizado, Búsqueda, Biblioteca, Ajustes, Dynamic Island, Onboarding
-├── src-island/           # Entrada dedicada de la ventana independiente de Dynamic Island
+SonoraMusic/
+├── src/                  # React 19, TypeScript, Tailwind CSS y Zustand
+├── src-island/           # Ventana independiente Dynamic Island (GPU)
 ├── src-tauri/src/        # Backend nativo en Rust (Tauri v2)
-│   ├── audio/            # Proxy HTTP local (Axum), caché, descifrado JS (rquickjs)
-│   ├── auth/             # Ventana aislada de login y firma SAPISIDHASH
-│   ├── innertube/        # Cliente y parsers de YouTube Music + letras
-│   ├── providers/        # Integraciones de YouTube Music, Spotify, Apple Music y SoundCloud
-│   ├── taste/            # Motor local de gustos, descubrimiento y Smart Cold-Start
-│   ├── offline/          # Gestor de descargas y almacenamiento offline
-│   ├── system/           # Dynamic Island, SMTC de Windows, bandeja, atajos globales y hardware
-│   └── updater.rs        # Auto-actualizador por GitHub Releases + verificación SHA-256
-└── scripts/
-    └── publish_release.ps1  # Script automatizado para compilar, firmar hashes y publicar releases
+│   ├── audio/            # Proxy HTTP (Axum), caché, rquickjs
+│   ├── auth/             # Ventana aislada + firma SAPISIDHASH
+│   ├── innertube/        # Cliente YouTube Music + letras
+│   ├── providers/        # YouTube Music, Spotify, Apple Music, SoundCloud
+│   ├── taste/            # Motor local de gustos & Smart Cold-Start
+│   ├── offline/          # Gestor de descargas offline
+│   ├── system/           # Dynamic Island, SMTC, tray, hotkeys
+│   └── updater.rs        # Auto-updater GitHub Releases + SHA-256
+└── scripts/publish_release.ps1
 ```
 
----
-
-## Desarrollo local
-
-### Requisitos
-- **Node.js** 18+ y **npm**
-- **Rust** (toolchain estable MSVC en Windows) y **WebView2**
-
-### Comandos principales
+## 💻 Desarrollo Local
 
 ```powershell
-# Instalar dependencias del frontend
+# Requisitos: Node.js 18+, Rust MSVC estable y WebView2
 npm install
+npm run tauri dev     # Desarrollo (Tauri + Vite)
+npm run tauri build   # Instaladores .exe NSIS y .msi
 
-# Ejecutar en modo desarrollo (Tauri + Vite)
-npm run tauri dev
-
-# Compilar instaladores de producción (.exe NSIS y .msi)
-npm run tauri build
-```
-
-### Verificación y tests
-
-```powershell
-# Frontend
+# Checks
 npm run build
-
-# Backend Rust
-cd src-tauri
-cargo clippy --all-targets -- -D warnings
-cargo test
+cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
+<div align="center">
+<br />
+<img src="./docs/assets/section-divider.svg" alt="" width="100%" />
+<sub>Hecho con 🦀 y 🎵 por <b>@J7pultra</b></sub>
+</div>
